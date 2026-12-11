@@ -528,6 +528,14 @@ export function mergeOverviewPaper(base = {}, incoming = {}) {
       continue;
     }
 
+    // Para `reviewed`, fica o valor mais forte (como na main):
+    // 'completed' > true > 'paused' > false/undefined
+    if (key === "reviewed") {
+      const reviewedRank = (v) => v === "completed" ? 3 : v === true ? 2 : v === "paused" ? 1 : 0;
+      if (reviewedRank(value) > reviewedRank(current)) merged[key] = value;
+      continue;
+    }
+
     const incomingHasValue = Array.isArray(value)
       ? value.length > 0
       : value !== undefined && value !== null && value !== "";
@@ -686,6 +694,11 @@ export function getPhaseArchiveRecords(phase = {}, projectPapers = []) {
       || safePaper.updatedAt
       || safePaper.createdAt
       || null;
+    // Revisão por fase (d278f93): vale o `reviewed` da classificação desta fase;
+    // sem ele, cai no campo de topo do artigo (dados antigos).
+    const reviewed = Object.prototype.hasOwnProperty.call(safeClassification, "reviewed")
+      ? safeClassification.reviewed
+      : safePaper.reviewed ?? false;
 
     const current = records.get(key);
     if (current) {
@@ -694,6 +707,9 @@ export function getPhaseArchiveRecords(phase = {}, projectPapers = []) {
         || safeClassification.inheritedFromPhaseLabel
         || fallback.inheritedFromPhaseLabel
         || null;
+      if (!Object.prototype.hasOwnProperty.call(current, "reviewed")) {
+        current.reviewed = reviewed;
+      }
       return current;
     }
 
@@ -708,6 +724,7 @@ export function getPhaseArchiveRecords(phase = {}, projectPapers = []) {
       outcome,
       categoryLabel,
       classifiedAt,
+      reviewed,
       inherited,
       inheritedFromPhaseLabel: safeClassification.inheritedFromPhaseLabel
         || fallback.inheritedFromPhaseLabel
@@ -948,6 +965,43 @@ export function getPaperReviewedForPhase(paper, phaseLabel) {
     return classification.reviewed;
   }
   return paper?.reviewed ?? false;
+}
+
+// true quando o valor de `reviewed` indica revisão concluída (true ou "completed").
+export function isReviewedComplete(value) {
+  return value === true || value === "completed";
+}
+
+// Devolve uma cópia do artigo com `reviewed` gravado na classificação da fase
+// (setPaperReviewedForPhase na main). O campo de topo `paper.reviewed` também é
+// atualizado, como na main, para compatibilidade com dados antigos.
+export function setPaperReviewedForPhase(paper, phaseLabel, reviewed) {
+  if (!paper || !phaseLabel) return paper;
+  const classifications = paper.classifications
+    && typeof paper.classifications === "object"
+    && !Array.isArray(paper.classifications)
+    ? { ...paper.classifications }
+    : {};
+  const current = getPaperClassificationForPhase(paper, phaseLabel);
+  classifications[phaseLabel] = {
+    ...(current || {}),
+    phaseLabel,
+    categoryLabel: current?.categoryLabel || paper.categoryLabel || null,
+    outcome: current?.outcome || paper.status || "pending",
+    reviewed,
+  };
+  return { ...paper, classifications, reviewed };
+}
+
+// O artigo foi incluído na própria fase (não herdado)? Usado para pedir confirmação
+// antes de iniciar o Snowballing a partir dele (commit 66b7bb2 da main).
+export function wasPaperIncludedInPhase(paper, phaseLabel) {
+  if (!paper || !phaseLabel) return false;
+  const classification = getPaperClassificationForPhase(paper, phaseLabel);
+  return Boolean(classification)
+    && normalizeMetricType(classification.outcome ?? paper.status, "pending") === "included"
+    && !isInheritedPhaseClassification(classification)
+    && classification.phaseLabel === phaseLabel;
 }
 
 // Critério de exclusão gravado na classificação (somente leitura).

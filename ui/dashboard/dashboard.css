@@ -4676,6 +4676,70 @@ a.phaseArchiveArticleTitle:hover{color:#146fd1;text-decoration:underline}
   border-color:#d5dbe3;
   color:#596579;
 }
+.phaseArchiveReviewBadge--paused{
+  background:var(--status-pending-bg);
+  border-color:var(--status-pending-border);
+  color:var(--status-pending-text);
+}
+
+/* Modais de Snowballing (Iniciar / Concluir), portados da main */
+.snowballModalCard{
+  max-width:420px;
+}
+.snowballModalHeader{
+  padding-bottom:10px;
+}
+.snowballModalText{
+  margin:12px 0 8px;
+  color:var(--text-muted);
+  font-size:14px;
+  line-height:1.5;
+}
+.snowballModalPaper{
+  margin:0 0 8px;
+  padding:8px 12px;
+  border:1px solid var(--border);
+  border-left:4px solid var(--green);
+  border-radius:var(--radius-sm);
+  background:var(--surface-soft);
+  color:var(--text-secondary);
+  font-size:13px;
+  font-weight:700;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.snowballModalHint{
+  margin:0;
+  color:var(--text-muted);
+  font-size:12px;
+}
+.snowballModalActions{
+  display:flex;
+  justify-content:flex-end;
+  gap:8px;
+  margin-top:20px;
+}
+.snowballModalBtn{
+  background:#fff;
+  color:var(--text-secondary);
+  border-color:var(--border-strong);
+  border-radius:var(--radius-md);
+}
+.snowballModalBtn:hover{
+  background:var(--surface-soft);
+  transform:none;
+}
+.snowballModalBtn--good{
+  background:var(--green);
+  border-color:var(--green);
+  color:#fff;
+  box-shadow:0 2px 4px rgba(0,0,0,.1);
+}
+.snowballModalBtn--good:hover{
+  background:var(--green-dark);
+  border-color:var(--green-dark);
+}
 .phaseArchiveCategoryBadge i{
   width:7px;
   height:7px;

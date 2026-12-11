@@ -27,7 +27,7 @@
     selectAllPapers,
     updatePaperFieldAction,
     toggleSnowballParentAction,
-    clearSnowballParent,
+    stopSnowballAction,
     openHistoryModal,
     openPaperEditModal,
     requestPaperBulkOutcomeAction,
@@ -43,6 +43,7 @@
     getPaperMetricLabel,
     getPaperOriginPhaseTitle,
     getPaperReviewedForPhase,
+    isReviewedComplete,
     getPaperClassificationForPhase,
     getCriterionForClassification,
     paperBelongsToPhase,
@@ -309,8 +310,8 @@
         <button
           type="button"
           class="btn small ghost"
-          title="Encerrar o modo Snowballing"
-          on:click={clearSnowballParent}
+          title="Parar o Snowballing (pausar ou finalizar o artigo)"
+          on:click={stopSnowballAction}
         >
           Parar
         </button>
@@ -513,7 +514,7 @@
                   type="button"
                   class="btn ghost small snowballBtn"
                   class:papersSnowballBtn--active={isSnowballActive}
-                  title={isSnowballActive ? "Snowballing ativo (clique para cancelar)" : "Iniciar Snowballing a partir deste artigo"}
+                  title={isSnowballActive ? "Snowballing ativo (clique para pausar ou finalizar)" : "Iniciar Snowballing a partir deste artigo"}
                   aria-label="Snowballing"
                   aria-pressed={isSnowballActive}
                   disabled={readOnly}
@@ -521,7 +522,7 @@
                 >
                   🔗
                 </button>
-                {#if reviewed === true || reviewed === "completed"}
+                {#if isReviewedComplete(reviewed)}
                   <span class="paperPhaseBadge papersReviewBadge papersReviewBadge--done" title="Snowballing / revisão concluída">✔ Revisado</span>
                 {:else if reviewed === "paused"}
                   <span class="paperPhaseBadge papersReviewBadge papersReviewBadge--paused" title="Snowballing pausado">⏸ Pausado</span>

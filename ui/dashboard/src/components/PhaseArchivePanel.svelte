@@ -13,7 +13,8 @@
     normalizeCategoryMetricType,
     inferMetricTypeFromCategory,
     normalizeStr,
-    isPaperLockedInActivePhase
+    isPaperLockedInActivePhase,
+    isReviewedComplete
   } from '../dashboardHelpers.js';
   import {
     projectStore,
@@ -28,7 +29,7 @@
     paperSearchQueryStore,
     updatePaperFieldAction,
     toggleSnowballParentAction,
-    clearSnowballParent,
+    stopSnowballAction,
     openHistoryModal,
     phaseArticlesViewModeStore,
     setPhaseArticlesViewMode,
@@ -226,6 +227,17 @@
     };
   }
 
+  // Selo de revisão por fase (d278f93): Revisado / Pausado / Não revisado.
+  function getReviewInfo(record) {
+    if (isReviewedComplete(record?.reviewed)) {
+      return { label: 'Revisado', cls: 'phaseArchiveReviewBadge--reviewed', title: 'O artigo foi marcado como revisado nesta fase.' };
+    }
+    if (record?.reviewed === 'paused') {
+      return { label: 'Pausado', cls: 'phaseArchiveReviewBadge--paused', title: 'O Snowballing deste artigo foi pausado nesta fase.' };
+    }
+    return { label: 'Não revisado', cls: 'phaseArchiveReviewBadge--notReviewed', title: 'O artigo não foi marcado como revisado nesta fase.' };
+  }
+
   function getOutcomeInfo(record) {
     if (record.inherited || isPaperLockedInActivePhase(record.paper, activePhaseObj?.label)) {
       return { label: 'Validado', cls: 'outcome--included', icon: '✓' };
@@ -326,8 +338,8 @@
       <button
         type="button"
         class="btn small ghost phaseSnowballStopBtn"
-        on:click={clearSnowballParent}
-        title="Encerrar o modo Snowballing a partir deste artigo"
+        on:click={stopSnowballAction}
+        title="Parar o Snowballing (pausar ou finalizar o artigo)"
       >
         Parar Snowballing
       </button>
@@ -551,6 +563,7 @@
             {#each filteredRecords as record (record.key)}
               {@const catInfo = getCategoryInfo(record)}
               {@const outcomeInfo = getOutcomeInfo(record)}
+              {@const reviewInfo = getReviewInfo(record)}
               {@const isSnowballActive = $currentSnowballParentIdStore === String(record.paper?.id)}
               {@const paperId = record.paper?.id}
               {@const isLocked = Boolean(record.inherited || isPaperLockedInActivePhase(record.paper, activePhaseObj?.label))}
@@ -592,6 +605,7 @@
                     <span class="outcomeIcon" aria-hidden="true">{outcomeInfo.icon}</span>
                     <span>{outcomeInfo.label}</span>
                   </span>
+                  <span class="phaseArchiveReviewBadge {reviewInfo.cls} phaseTableReviewBadge" title={reviewInfo.title}>{reviewInfo.label}</span>
                 </td>
 
                 <td class="phaseTableCellCategory">
@@ -679,7 +693,7 @@
                       type="button"
                       class="phaseMiniIconBtn"
                       class:active={isSnowballActive}
-                      title={isSnowballActive ? "Snowballing ativo (clique para cancelar)" : "Iniciar Snowballing a partir deste artigo"}
+                      title={isSnowballActive ? "Snowballing ativo (clique para pausar ou finalizar)" : "Iniciar Snowballing a partir deste artigo"}
                       on:click={() => toggleSnowballParentAction(paperId, record.paper?.title || "(sem título)")}
                     >
                       🔗
@@ -706,6 +720,7 @@
         {#each filteredRecords as record (record.key)}
           {@const catInfo = getCategoryInfo(record)}
           {@const outcomeInfo = getOutcomeInfo(record)}
+          {@const reviewInfo = getReviewInfo(record)}
           {@const authors = getPaperAuthorsText(record.paper)}
           {@const year = extractPaperYear(record.paper)}
           {@const venue = record.paper?.venue || record.paper?.journal || record.paper?.publisher}
@@ -729,6 +744,8 @@
                   <i style="background: {catInfo.color}"></i>
                   <span>{catInfo.name}</span>
                 </span>
+
+                <span class="phaseArchiveReviewBadge {reviewInfo.cls}" title={reviewInfo.title}>{reviewInfo.label}</span>
               </div>
 
               <div class="phaseCardTopRight">
@@ -743,7 +760,7 @@
                   class="btn ghost small snowballBtn phaseCardSnowballBtn"
                   class:active={isSnowballActive}
                   title={isSnowballActive
-                    ? "Snowballing ativo (clique para cancelar)"
+                    ? "Snowballing ativo (clique para pausar ou finalizar)"
                     : "Iniciar busca Snowballing a partir deste artigo"}
                   on:click={() => toggleSnowballParentAction(paperId, record.paper?.title || "(sem título)")}
                 >

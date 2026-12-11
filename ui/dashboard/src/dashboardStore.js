@@ -26,7 +26,10 @@ import {
   getPapersForCategory,
   getCategoryDeletionBlockReason,
   parseBooleanTags,
-  cleanPaperTags
+  cleanPaperTags,
+  getPaperReviewedForPhase,
+  setPaperReviewedForPhase,
+  wasPaperIncludedInPhase
 } from './dashboardHelpers.js';
 
 
@@ -861,16 +864,143 @@ export async function enrichPaperMetadataFromDoiAction({ doi, title, year } = {}
   }
 }
 
+// Snowballing: modais "Iniciar Snowballing?" e "Concluir Snowballing?" (commits
+// b912329 e 66b7bb2 da main). Um único fluxo, usado na aba Artigos e no painel de fase.
+// snowballModalStore: { mode: 'start' | 'stop', paperId, paperTitle, phaseLabel, resolve }
+export const snowballModalStore = writable(null);
+
+function openSnowballModal(mode, data = {}) {
+  return new Promise((resolve) => {
+    snowballModalStore.set({
+      ...data,
+      mode,
+      resolve: (value) => {
+        snowballModalStore.set(null);
+        resolve(value);
+      }
+    });
+  });
+}
+
+// Fecha o modal aberto com a resposta dada ('proceed' | 'paused' | 'completed' | null).
+export function resolveSnowballModal(value = null) {
+  const current = get(snowballModalStore);
+  if (current && typeof current.resolve === "function") {
+    current.resolve(value);
+  } else {
+    snowballModalStore.set(null);
+  }
+}
+
+function getSnowballPhaseLabel(paper = null) {
+  return get(activePhaseLabelStore)
+    || paper?.phaseLabel
+    || paper?.iterationId
+    || null;
+}
+
+async function startSnowballParent(paperId, paperTitle) {
+  currentSnowballParentIdStore.set(String(paperId));
+  currentSnowballTitleStore.set(paperTitle);
+  await storage.set({ svat_current_snowball_parent: String(paperId), svat_current_snowball_title: paperTitle });
+}
+
+// Botão 🔗 (aba Artigos e painel de fase). Ligar: pede confirmação quando o artigo
+// foi incluído na própria fase ativa. Desligar: abre "Concluir Snowballing?".
 export async function toggleSnowballParentAction(paperId, paperTitle) {
   const currentId = get(currentSnowballParentIdStore);
-  if (currentId === String(paperId)) {
-    currentSnowballParentIdStore.set(null);
-    currentSnowballTitleStore.set(null);
-    await storage.set({ svat_current_snowball_parent: null, svat_current_snowball_title: null });
-  } else {
-    currentSnowballParentIdStore.set(String(paperId));
-    currentSnowballTitleStore.set(paperTitle);
-    await storage.set({ svat_current_snowball_parent: String(paperId), svat_current_snowball_title: paperTitle });
+  if (currentId && currentId === String(paperId)) {
+    await stopSnowballAction();
+    return;
+  }
+
+  const paper = get(papersStore).find(p => String(p.id) === String(paperId)) || null;
+  const phaseLabel = getSnowballPhaseLabel(paper);
+  if (paper && wasPaperIncludedInPhase(paper, phaseLabel)) {
+    const answer = await openSnowballModal('start', { paperId: String(paperId), paperTitle, phaseLabel });
+    if (answer !== 'proceed') return;
+  }
+
+  await startSnowballParent(paperId, paperTitle);
+}
+
+// Encerra o Snowballing ativo perguntando se foi só pausa ou conclusão. Grava
+// `reviewed` ("paused" | "completed") na classificação da fase ativa, no arquivo
+// do artigo (save_paper) e no svat_papers, e registra no histórico. Fechar o modal
+// sem escolher mantém o Snowballing ativo.
+export async function stopSnowballAction() {
+  const parentId = get(currentSnowballParentIdStore);
+  if (!parentId) return;
+  const parentTitle = get(currentSnowballTitleStore);
+
+  const projectPaper = get(papersStore).find(p => String(p.id) === String(parentId)) || null;
+  const phaseLabel = getSnowballPhaseLabel(projectPaper);
+  const answer = await openSnowballModal('stop', {
+    paperId: String(parentId),
+    paperTitle: parentTitle || projectPaper?.title || "",
+    phaseLabel
+  });
+  if (answer !== 'paused' && answer !== 'completed') return;
+
+  try {
+    await savePaperReviewedForPhase(parentId, projectPaper, phaseLabel, answer);
+  } catch (err) {
+    console.warn("Falha ao gravar a revisão do Snowballing", err);
+    showNotice(err?.message || "Não foi possível gravar o status do Snowballing.", "error");
+  }
+
+  await clearSnowballParent();
+  await loadDashboardState(true);
+  showNotice(
+    answer === 'completed'
+      ? "Snowballing finalizado: artigo marcado como revisado nesta fase."
+      : "Snowballing pausado.",
+    "success",
+    3200
+  );
+}
+
+async function savePaperReviewedForPhase(paperId, projectPaper, phaseLabel, next) {
+  let scopedPapers = [];
+  let scopedIndex = -1;
+  try {
+    const scoped = await storage.get(["svat_papers"]);
+    scopedPapers = Array.isArray(scoped?.svat_papers) ? scoped.svat_papers : [];
+    scopedIndex = scopedPapers.findIndex(p => String(p.id) === String(paperId));
+    if (scopedIndex < 0 && projectPaper?.url) {
+      const url = normalizeUrl(projectPaper.url);
+      scopedIndex = scopedPapers.findIndex(p => normalizeUrl(p?.url || '') === url);
+    }
+  } catch {}
+
+  const scopedPaper = scopedIndex >= 0 ? scopedPapers[scopedIndex] : null;
+  const basePaper = projectPaper || scopedPaper;
+  if (!basePaper) return;
+
+  const prev = getPaperReviewedForPhase(basePaper, phaseLabel);
+  const updatedAt = new Date().toISOString();
+  const history = Array.isArray(basePaper.history) ? [...basePaper.history] : [];
+  history.push({
+    ts: updatedAt,
+    action: "update_field",
+    details: { field: "reviewed", from: prev, to: next, phaseLabel }
+  });
+
+  if (projectPaper && !String(projectPaper.id).startsWith('marked:')) {
+    const nextPaper = { ...setPaperReviewedForPhase(projectPaper, phaseLabel, next), updatedAt, history };
+    const result = await storage.savePaper(nextPaper);
+    if (result?.status === "error") {
+      throw new Error(result.message || "Não foi possível salvar o artigo.");
+    }
+  }
+
+  if (scopedPaper) {
+    scopedPapers[scopedIndex] = { ...setPaperReviewedForPhase(scopedPaper, phaseLabel, next), updatedAt, history };
+    try {
+      await storage.set({ svat_papers: scopedPapers });
+    } catch (e) {
+      console.warn("Não foi possível sincronizar svat_papers:", e);
+    }
   }
 }
 
