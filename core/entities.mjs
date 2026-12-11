@@ -124,7 +124,7 @@ class Project {
     if (persistedActive) return;
 
     const firstPending = this.phases.find(phase => !phase.completed) || null;
-    this.activePhaseLabel = firstPending?.label || null;
+    this.activePhaseLabel = firstPending?.label || this.phases.at(-1)?.label || null;
   }
 
   // --- Category management ---
@@ -407,7 +407,7 @@ class Project {
     this.phases[phaseIndex] = nextPhase;
     if (this.activePhaseLabel === previousPhase.label) {
       this.activePhaseLabel = isCompletingNow
-        ? (this.phases[phaseIndex + 1]?.label || null)
+        ? (this.phases[phaseIndex + 1]?.label || nextPhase.label)
         : nextPhase.label;
     } else if (isReopening) {
       this.activePhaseLabel = nextPhase.label;
@@ -526,8 +526,15 @@ class Paper {
     this.authors = checkArray(data.authors);
     this.authorsRaw = data.authorsRaw || "";
     this.year = data.year || null;
+    this.publication = data.publication || "";
+    this.publisher = data.publisher || "";
+    this.snippet = data.snippet || "";
+    this.citationsCount = data.citationsCount || null;
+    this.pdfLink = data.pdfLink || "";
+    this.doi = data.doi || "";
     this.origin = data.origin || null;
     this.status = normalizeMetricType(data.status, "pending");
+    this.reviewed = data.reviewed ?? false;
     this.categoryLabel = data.categoryLabel || data.categoryId || null;
     this.phaseLabel = data.phaseLabel || data.phaseId || null;
     this.classifications = data.classifications && typeof data.classifications === "object" && !Array.isArray(data.classifications)
@@ -544,6 +551,8 @@ class Paper {
     this.updatedAt = data.updatedAt || new Date().toISOString();
     this.history = checkArray(data.history);
     this.parentPaperId = data.parentPaperId || null;
+    this.abstract = data.abstract || "";
+    this.enrichmentSource = data.enrichmentSource || null;
   }
 
 
@@ -623,8 +632,15 @@ class Paper {
       authors: this.authors,
       authorsRaw: this.authorsRaw,
       year: this.year,
+      publication: this.publication,
+      publisher: this.publisher,
+      snippet: this.snippet,
+      citationsCount: this.citationsCount,
+      pdfLink: this.pdfLink,
+      doi: this.doi,
       origin: this.origin,
       status: this.status,
+      reviewed: this.reviewed,
       categoryLabel: this.categoryLabel,
       phaseLabel: this.phaseLabel,
       classifications: this.classifications,
@@ -650,9 +666,29 @@ class Paper {
 
 
 function normalizeCategoryCriteria(value) {
-  // Formato atual: lista de textos pertencentes exclusivamente à categoria.
+  // Critérios novos preservam identificador e versão; textos antigos continuam válidos.
   if (Array.isArray(value)) {
-    return uniqueStrings(value.map(item => typeof item === "string" ? item.trim() : item?.title?.trim()).filter(Boolean));
+    const normalized = [];
+    for (const item of value) {
+      if (typeof item === "string") {
+        const title = item.trim();
+        if (title && !normalized.includes(title)) normalized.push(title);
+        continue;
+      }
+      if (!item || typeof item !== "object") continue;
+      const title = String(item.title || item.label || "").trim();
+      if (!title) continue;
+      const criterion = {
+        ...item,
+        title,
+        label: item.label || slugify(title),
+        version: Number.isInteger(item.version) && item.version > 0 ? item.version : 1,
+      };
+      if (!normalized.some(existing => (
+        typeof existing === "string" ? existing === title : existing.id === criterion.id || existing.title === title
+      ))) normalized.push(criterion);
+    }
+    return normalized;
   }
 
   // Compatibilidade com projetos criados pelo formato antigo.

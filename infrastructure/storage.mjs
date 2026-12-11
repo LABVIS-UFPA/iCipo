@@ -152,7 +152,8 @@ class NodeFsStrategy {
       phase => phase?.label === normalized.activePhaseLabel && !phase?.completed
     );
     const firstPendingPhase = normalized.phases.find(phase => !phase?.completed) || null;
-    normalized.activePhaseLabel = (persistedActive || firstPendingPhase)?.label || null;
+    const fallbackPhase = normalized.phases.at(-1) || null;
+    normalized.activePhaseLabel = (persistedActive || firstPendingPhase || fallbackPhase)?.label || null;
 
     // Projetos antigos podem chegar sem categorias vinculadas. Quando já há
     // categorias no projeto, garante ao menos uma opção ativa em cada fase.
@@ -238,6 +239,14 @@ class NodeFsStrategy {
       entryType: paper.entryType || (paper.inherited ? 'inherited' : 'new'),
       inheritedFromPhaseLabel: paper.inheritedFromPhaseLabel || null,
     };
+  }
+
+  getPaperReviewedForPhase(paper, phaseLabel) {
+    const classification = this.getPaperClassificationForPhase(paper, phaseLabel);
+    if (classification && Object.prototype.hasOwnProperty.call(classification, 'reviewed')) {
+      return classification.reviewed;
+    }
+    return paper?.reviewed ?? false;
   }
 
   getCategoryMap(project = {}) {
@@ -515,7 +524,10 @@ class NodeFsStrategy {
     });
   }
 
-  inheritIncludedPapers(projectID, project, previousPhase, nextPhase, { activateNextPhase = true } = {}) {
+  inheritIncludedPapers(projectID, project, previousPhase, nextPhase, {
+    activateNextPhase = true,
+    reviewDecisions = {},
+  } = {}) {
     const inheritedPapers = previousPhase
       ? this.collectIncludedPapersForPhase(projectID, previousPhase.label)
       : [];
@@ -544,6 +556,10 @@ class NodeFsStrategy {
         ? { ...sourcePaper.classifications }
         : {};
       const sourceClassification = this.getPaperClassificationForPhase(sourcePaper, previousPhase?.label);
+      const paperKey = String(paperId);
+      const inheritedReviewed = Object.prototype.hasOwnProperty.call(reviewDecisions, paperKey)
+        ? reviewDecisions[paperKey]
+        : this.getPaperReviewedForPhase(sourcePaper, previousPhase?.label);
       const targetCategory = this.getPhaseIncludedCategory(
         project,
         nextPhase,
@@ -553,6 +569,7 @@ class NodeFsStrategy {
         phaseLabel: nextPhase.label,
         categoryLabel: targetCategory?.label || null,
         outcome: 'included',
+        reviewed: inheritedReviewed,
         classifiedAt: inheritedAt,
         inherited: true,
         entryType: 'inherited',
@@ -571,6 +588,7 @@ class NodeFsStrategy {
           toPhaseLabel: nextPhase.label,
           category: targetCategory?.label || null,
           metricType: 'included',
+          reviewed: inheritedReviewed,
         },
       });
 
@@ -578,6 +596,7 @@ class NodeFsStrategy {
         ...sourcePaper,
         id: paperId,
         status: 'included',
+        reviewed: inheritedReviewed,
         categoryLabel: targetCategory?.label || null,
         phaseLabel: nextPhase.label,
         iterationId: nextPhase.label,
@@ -650,9 +669,10 @@ class NodeFsStrategy {
     };
   }
 
-  inheritIncludedPapersForNewPhase(projectID, project, previousPhase, nextPhase) {
+  inheritIncludedPapersForNewPhase(projectID, project, previousPhase, nextPhase, reviewDecisions = {}) {
     return this.inheritIncludedPapers(projectID, project, previousPhase, nextPhase, {
       activateNextPhase: false,
+      reviewDecisions,
     });
   }
 
@@ -673,13 +693,24 @@ class NodeFsStrategy {
         ? { ...paper.classifications }
         : {};
 
-      if (Object.prototype.hasOwnProperty.call(classifications, deletedPhaseLabel)) {
-        delete classifications[deletedPhaseLabel];
-        paper.classifications = classifications;
-        changed = true;
+      for (const [classificationPhaseLabel, classification] of Object.entries(classifications)) {
+        const isDeletedPhaseClassification = classificationPhaseLabel === deletedPhaseLabel
+          || classification?.phaseLabel === deletedPhaseLabel;
+        const inheritsFromDeletedPhase = classification?.inheritedFromPhaseLabel === deletedPhaseLabel;
+
+        if (isDeletedPhaseClassification || inheritsFromDeletedPhase) {
+          delete classifications[classificationPhaseLabel];
+          changed = true;
+        }
       }
 
-      if (paper.phaseLabel === deletedPhaseLabel || paper.iterationId === deletedPhaseLabel) {
+      if (changed) paper.classifications = classifications;
+
+      if (
+        changed
+        || paper.phaseLabel === deletedPhaseLabel
+        || paper.iterationId === deletedPhaseLabel
+      ) {
         const fallbackClassification = fallbackPhaseLabel
           ? classifications[fallbackPhaseLabel]
           : null;
@@ -946,6 +977,123 @@ class NodeFsStrategy {
     } catch (e) {
       return { status: "error", message: e.message };
     }
+  }
+
+  async exportActiveProject() {
+    if (!this.activeProjectID) {
+      return { status: 'error', message: 'Nenhum projeto está aberto no momento.' };
+    }
+
+    const projectID = this.activeProjectID;
+    const projectPath = this.path.join(projectID, 'project.json');
+    const project = this.readJson(projectPath);
+    if (!project || typeof project !== 'object') {
+      return { status: 'error', message: 'Não foi possível localizar os dados do projeto ativo.' };
+    }
+
+    const papers = this.readProjectPaperEntries(projectID).map(({ paper }) => paper);
+    const phaseStorage = {};
+    const phasesDir = this.path.join(this.baseDir, projectID, 'phases');
+
+    if (this.fs.existsSync(phasesDir)) {
+      for (const phaseLabel of this.fs.readdirSync(phasesDir)) {
+        const phaseDir = this.path.join(phasesDir, phaseLabel);
+        if (!this.fs.statSync(phaseDir).isDirectory()) continue;
+
+        const storageData = this.readJson(this.path.join(projectID, 'phases', phaseLabel, 'storage.json'));
+        if (storageData && typeof storageData === 'object') {
+          phaseStorage[phaseLabel] = storageData;
+        }
+      }
+    }
+
+    return {
+      status: 'ok',
+      data: {
+        format: 'icipo-project-backup',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        projectId: projectID,
+        project,
+        papers,
+        phaseStorage,
+      },
+    };
+  }
+
+  async importProjectBackup(backup) {
+    if (!backup || backup.format !== 'icipo-project-backup' || backup.version !== 1) {
+      return { status: 'error', message: 'Arquivo de backup de projeto inválido ou incompatível.' };
+    }
+
+    const projectID = String(backup.projectId || '').trim();
+    const project = backup.project;
+    if (!/^[a-zA-Z0-9._-]+$/.test(projectID)) {
+      return { status: 'error', message: 'O backup possui um identificador de projeto inválido.' };
+    }
+    if (!project || typeof project !== 'object' || project.id !== projectID) {
+      return { status: 'error', message: 'O backup não contém um projeto válido.' };
+    }
+    if (!Array.isArray(backup.papers) || !backup.papers.every(paper => paper && typeof paper === 'object' && (paper.id || paper.id === 0))) {
+      return { status: 'error', message: 'O backup contém uma lista de artigos inválida.' };
+    }
+    if (!backup.papers.every(paper => /^[a-zA-Z0-9._-]+$/.test(String(paper.id)))) {
+      return { status: 'error', message: 'O backup contém um identificador de artigo inválido.' };
+    }
+    if (!backup.phaseStorage || typeof backup.phaseStorage !== 'object' || Array.isArray(backup.phaseStorage)) {
+      return { status: 'error', message: 'O backup contém dados de fases inválidos.' };
+    }
+    const phaseEntries = Object.entries(backup.phaseStorage);
+    if (phaseEntries.some(([phaseLabel, phaseData]) => (
+      !/^[a-zA-Z0-9._-]+$/.test(phaseLabel)
+      || !phaseData
+      || typeof phaseData !== 'object'
+      || Array.isArray(phaseData)
+    ))) {
+      return { status: 'error', message: 'O backup contém uma fase inválida.' };
+    }
+
+    const projectDir = this.path.join(this.baseDir, projectID);
+    const papersDir = this.path.join(projectDir, 'papers');
+    const phasesDir = this.path.join(projectDir, 'phases');
+    const restoredProject = this.normalizeProjectPhaseCategoryModel(project);
+
+    this.ensureDir(projectDir);
+    if (this.fs.existsSync(papersDir)) this.fs.rmSync(papersDir, { recursive: true, force: true });
+    if (this.fs.existsSync(phasesDir)) this.fs.rmSync(phasesDir, { recursive: true, force: true });
+
+    this.writeJson(this.path.join(projectID, 'project.json'), restoredProject);
+    for (const paper of backup.papers) {
+      this.writeJson(this.path.join(projectID, 'papers', `${paper.id}.json`), paper);
+    }
+
+    for (const [phaseLabel, phaseData] of phaseEntries) {
+      this.writeJson(this.path.join(projectID, 'phases', phaseLabel, 'storage.json'), phaseData);
+    }
+
+    const config = this.readJson('config.json') || { projects: [] };
+    config.projects = Array.isArray(config.projects) ? config.projects : [];
+    const projectSummary = {
+      id: projectID,
+      name: restoredProject.name,
+      researchers: restoredProject.researchers,
+    };
+    const projectIndex = config.projects.findIndex(item => item?.id === projectID);
+    if (projectIndex === -1) config.projects.push(projectSummary);
+    else config.projects[projectIndex] = { ...config.projects[projectIndex], ...projectSummary };
+    this.writeJson('config.json', config);
+
+    this.activeProjectID = projectID;
+    this.activeProjectData = restoredProject;
+    return {
+      status: 'ok',
+      message: 'Projeto restaurado com sucesso.',
+      data: {
+        projectId: projectID,
+        papers: backup.papers.length,
+        phases: Object.keys(backup.phaseStorage).length,
+      },
+    };
   }
 
   // Storage-like get/set methods (chrome.storage.local-like behavior)
@@ -1229,6 +1377,11 @@ class NodeFsStrategy {
     this.syncPhasePaperBuckets(projectID, project);
 
     const phase = this.normalizePhase(phaseData);
+    const reviewDecisions = phaseData?.inheritedPaperReviewStatus
+      && typeof phaseData.inheritedPaperReviewStatus === 'object'
+      && !Array.isArray(phaseData.inheritedPaperReviewStatus)
+      ? phaseData.inheritedPaperReviewStatus
+      : {};
     // A criação serve apenas para montar o plano de pesquisa. Toda nova fase
     // nasce pendente/planejada e não recebe artigos até chegar a sua vez na
     // progressão sequencial.
@@ -1255,7 +1408,13 @@ class NodeFsStrategy {
       ? project.phases[project.phases.length - 2]
       : null;
     if (previousPhase) {
-      const inheritanceResult = this.inheritIncludedPapersForNewPhase(projectID, project, previousPhase, phase);
+      const inheritanceResult = this.inheritIncludedPapersForNewPhase(
+        projectID,
+        project,
+        previousPhase,
+        phase,
+        reviewDecisions,
+      );
       if (inheritanceResult?.status === 'error') return inheritanceResult;
     }
 
@@ -1339,7 +1498,7 @@ class NodeFsStrategy {
     project.phases[idx] = phase;
     if (isActivePhase) {
       project.activePhaseLabel = isCompletingNow
-        ? (nextPhase?.label || null)
+        ? (nextPhase?.label || phase.label)
         : phase.label;
     } else if (isReopening) {
       project.activePhaseLabel = phase.label;
@@ -1501,32 +1660,35 @@ class NodeFsStrategy {
       };
     }
 
-    project.phases.splice(phaseIndex, 1);
-    const previousPhase = phaseIndex > 0 ? project.phases[phaseIndex - 1] : null;
-    if (previousPhase) {
-      previousPhase.completed = false;
-      project.activePhaseLabel = previousPhase.label;
+    const wasActivePhase = project.activePhaseLabel === phaseLabel;
+    project.phases = project.phases.filter((phase) => phase?.label !== phaseLabel);
+
+    let nextActivePhase = project.phases.find((phase) => phase.label === project.activePhaseLabel) || null;
+    if (wasActivePhase) {
+      nextActivePhase = project.phases[phaseIndex]
+        || project.phases[phaseIndex - 1]
+        || project.phases.find((phase) => !phase.completed)
+        || null;
+      if (nextActivePhase) {
+        nextActivePhase.completed = false;
+        project.activePhaseLabel = nextActivePhase.label;
+      } else {
+        project.activePhaseLabel = null;
+      }
     }
-    const nextActivePhase = previousPhase
-      || project.phases[phaseIndex]
-      || project.phases.find((p) => !p.completed)
-      || project.phases.at(-1)
-      || null;
 
     const phaseDir = this.path.join(this.baseDir, projectID, 'phases', phaseLabel);
     if (this.fs.existsSync(phaseDir)) {
       this.fs.rmSync(phaseDir, { recursive: true, force: true });
     }
-    this.cleanupDeletedPhasePaperReferences(projectID, phaseLabel, nextActivePhase?.label || previousPhase?.label || null);
-
-    if (project.activePhaseLabel === phaseLabel) {
-      project.activePhaseLabel = nextActivePhase?.label || null;
-    }
+    this.cleanupDeletedPhasePaperReferences(projectID, phaseLabel, nextActivePhase?.label || null);
 
     project.updatedAt = new Date().toISOString();
     this.syncPhasePaperBuckets(projectID, project);
     this.writeJson(relPath, project);
-    if (this.activeProjectID === projectID) this.activeProjectData = project;
+    if (this.activeProjectID === projectID) {
+      this.activeProjectData = this.normalizeProjectPhaseCategoryModel(project);
+    }
 
     console.log('✅ Fase removida do project.json:', phaseLabel);
     return { status: 'ok', message: 'Fase removida com sucesso.', data: { activePhaseLabel: project.activePhaseLabel || null } };
@@ -1775,6 +1937,21 @@ class WebSocketStrategy {
     } catch (e) {
       return null;
     }
+  }
+
+  async exportActiveProject() {
+    const data = await this.send('export_active_project', {});
+    return { status: 'ok', data };
+  }
+
+  async importProjectBackup(backup) {
+    const result = await this.send('import_project_backup', { backup });
+    if (result) {
+      await this.notifyContextMenuRefresh();
+      await this.notifyScholarRefresh();
+      await this.notifyDataRefresh('project_imported', { projectID: backup?.projectId || null });
+    }
+    return { status: 'ok', data: result };
   }
 
   async deleteProject(projectID) {
@@ -2154,6 +2331,16 @@ class StorageService {
   async getActiveProject() {
     if (!this.initialized) await this.init();
     return this.strategy.getActiveProject();
+  }
+
+  async exportActiveProject() {
+    if (!this.initialized) await this.init();
+    return this.strategy.exportActiveProject();
+  }
+
+  async importProjectBackup(backup) {
+    if (!this.initialized) await this.init();
+    return this.strategy.importProjectBackup(backup);
   }
 
   // Expose strategy's sync function to be triggered from background script
