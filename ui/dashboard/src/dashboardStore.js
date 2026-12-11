@@ -72,7 +72,7 @@ export const papersStore = writable([]);
 export const highlightedLinksStore = writable({});
 export const accessStateStore = writable('loading'); // 'loading' | 'ready' | 'project-required' | 'offline'
 
-export const DASHBOARD_VIEWS = ['phases', 'categories'];
+export const DASHBOARD_VIEWS = ['overview', 'phases', 'categories'];
 
 export function getSavedDashboardView() {
   if (typeof window !== 'undefined' && window.location.hash) {
@@ -85,7 +85,7 @@ export function getSavedDashboardView() {
       return saved.toLowerCase().trim();
     }
   } catch {}
-  return 'phases';
+  return 'overview';
 }
 
 export function persistDashboardView(view) {
@@ -491,20 +491,20 @@ export async function loadDashboardState(silent = false) {
     let targetView;
     if (!isComplete) {
       if (currentStage === 'overview') {
-        targetView = 'phases';
+        targetView = 'overview';
       } else if (currentStage === 'categories') {
         targetView = 'categories';
       } else if (currentStage === 'phases') {
         targetView = 'phases';
       } else if (currentStage === 'scholar') {
-        targetView = 'phases';
+        targetView = 'overview';
       }
     } else {
       const currentView = get(activeViewStore);
       const savedView = getSavedDashboardView();
       targetView = currentView && DASHBOARD_VIEWS.includes(currentView)
         ? currentView
-        : (savedView || 'phases');
+        : (savedView || 'overview');
     }
 
     persistDashboardView(targetView);
