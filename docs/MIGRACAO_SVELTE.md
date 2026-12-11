@@ -66,3 +66,33 @@ npm run dev:dashboard
    npm run build
    ```
    E clique no botão de recarregar (⟳) na página de extensões do Chrome.
+
+---
+
+## Merge da main (dezembro/2026)
+
+A main continuou evoluindo o dashboard e as configurações em JS puro enquanto esta branch migrava para Svelte. Ela foi mesclada aqui, e `ui/dashboard/dashboard.js` e `ui/options/options.js` continuam removidos: tudo que a main fez neles foi portado para os componentes Svelte.
+
+### Onde ficou cada funcionalidade da main
+
+| Funcionalidade (commits da main) | Onde está no Svelte |
+| --- | --- |
+| Backup só do projeto ativo e restauração de projeto (3d819e7, f06debc) | `ui/options/src/App.svelte` |
+| Aba Artigos: coluna Fase, filtros, ações em lote (4737b64, a08efd5, baaf884) | `ui/dashboard/src/views/PapersView.svelte` |
+| Edição de metadados e busca por DOI (ea770c5, ed58a7e, d71ba8e) | `components/PaperEditModal.svelte` |
+| Snowballing: modais de início e conclusão, revisão por fase (b912329, 66b7bb2, d278f93) | `components/SnowballStartModal.svelte`, `components/SnowballStopModal.svelte`, `stopSnowballAction` no store |
+| Critério de exclusão na triagem (2a52593) | `components/PaperBulkCategoryModal.svelte`, `CategoryPanel.svelte` |
+| Herança de artigos com revisão dos herdados (ef1fde6, d278f93, 7225973) | `components/InheritanceReviewModal.svelte`, `PhasePanel.svelte` |
+| Bloqueio de novas fases e recarga após salvar/excluir fase (faa85cc, 5dfeb6f, 6c3affd) | `views/PhasesView.svelte`, `savePhaseAction`/`deletePhaseAction` no store |
+| Destaque por DOI e título nas bases acadêmicas (6630c90, dcb34b4, 7343eda) | `content.js` e `background.js` (fora do Svelte) |
+
+A aba Visão Geral, que tinha saído desta branch, voltou (`views/OverviewView.svelte`). Clicar numa métrica ou categoria dela abre a aba Artigos já filtrada.
+
+### Regras combinadas no merge
+
+- Destaque no navegador: vale a classificação da fase ativa, e categorias desmarcadas na fase ativa não são destacadas, tanto por URL quanto por DOI/título. O mapa `highlightedLinks` aceita o formato antigo (só a cor) e o novo (`{ color, categoryName }`).
+- "Remover marcados" tira a classificação do artigo na fase, como nesta branch. Ele não apaga o artigo da base, que era o comportamento da main.
+- Fechar o modal "Concluir Snowballing" sem escolher mantém o Snowballing ativo.
+- Reclassificar um artigo como incluído ou pendente apaga o critério de exclusão que ele tinha naquela fase.
+- O modal de herança usa como origem a última fase do plano, que é de onde o servidor herda.
+- A escolha do interruptor "Bloquear novas fases" fica salva no `localStorage`.
