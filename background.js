@@ -422,6 +422,7 @@ function removePaperFromPhase(paper, phaseLabel, project = null) {
       ? project.categories.map(category => category?.label).filter(Boolean)
       : []
   );
+  const categoryLabel = latestClassification?.categoryLabel || null;
   const tags = cleanPaperTags(paper.tags, project?.categories);
 
   const status = normalizeMetricType(latestClassification?.outcome, 'pending');
