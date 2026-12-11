@@ -330,6 +330,14 @@ export const filteredPapersStore = derived(
 let liveSyncBound = false;
 let lastDataRevisionId = '';
 let refreshDebounceTimer = null;
+// Cada chamada de loadDashboardState recebe um número; só a mais recente pode
+// atualizar os stores. Sem isso, uma recarga antiga (disparada por um evento do
+// storage no meio de um salvamento) pode terminar por último e mostrar dados velhos.
+let dashboardLoadSeq = 0;
+// Enquanto uma fase é salva, as recargas automáticas por evento ficam suspensas;
+// o próprio savePhaseAction recarrega tudo no fim.
+let phaseSaveInProgress = false;
+let refreshDeferredDuringSave = false;
 let storageChangeListener = null;
 
 function unwrapStoragePayload(response) {
@@ -381,9 +389,12 @@ async function loadProjectForDashboard(projectId = null) {
 }
 
 export async function loadDashboardState(silent = false, { projectId = null } = {}) {
+  const loadSeq = ++dashboardLoadSeq;
+  const isStaleLoad = () => loadSeq !== dashboardLoadSeq;
   if (!silent) accessStateStore.set('loading');
   try {
     const res = await loadProjectForDashboard(projectId);
+    if (isStaleLoad()) return;
     if (!res || !res.id) {
       accessStateStore.set('project-required');
       phaseCreationRequiredStore.set(false);
@@ -395,7 +406,6 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
     }
 
     let project = res;
-    projectStore.set(project);
 
     let consolidatedPapers = [];
     try {
@@ -407,7 +417,7 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
     }
 
     const { highlightedLinks, scopedPapers } = await fetchOverviewContext(project, consolidatedPapers);
-    highlightedLinksStore.set(highlightedLinks);
+    if (isStaleLoad()) return;
 
     const mergedPapers = getMergedPapers(consolidatedPapers, scopedPapers, highlightedLinks);
     const activePhaseObj = (project.phases || []).find(p => p.label === project.activePhaseLabel && !p.completed)
@@ -427,10 +437,15 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
         : cleanTags;
       return { ...paper, tags: nextTags };
     });
+    // Projeto e artigos vão para a tela juntos: a fase nova nunca aparece
+    // com a lista de artigos anterior ao salvamento.
+    projectStore.set(project);
+    highlightedLinksStore.set(highlightedLinks);
     papersStore.set(cleanedPapers);
 
     try {
       const snowballData = await storage.get(["svat_current_snowball_parent", "svat_current_snowball_title"]);
+      if (isStaleLoad()) return;
       currentSnowballParentIdStore.set(snowballData.svat_current_snowball_parent || null);
       currentSnowballTitleStore.set(snowballData.svat_current_snowball_title || null);
     } catch {}
@@ -536,6 +551,7 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
     persistDashboardView(targetView);
     activeViewStore.set(targetView);
   } catch (err) {
+    if (isStaleLoad()) return;
     console.error('Falha ao carregar estado do dashboard:', err);
     if (err?.message === "No active project") {
       accessStateStore.set('project-required');
@@ -548,6 +564,10 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
 }
 
 export function scheduleDashboardRefresh(reason = "storage_change", delayMs = 220) {
+  if (phaseSaveInProgress) {
+    refreshDeferredDuringSave = true;
+    return;
+  }
   if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
   refreshDebounceTimer = setTimeout(() => {
     loadDashboardState();
@@ -1673,6 +1693,22 @@ export function closePhasePanel() {
 }
 
 export async function savePhaseAction(phasePayload, phaseEditingLabel = null) {
+  phaseSaveInProgress = true;
+  refreshDeferredDuringSave = false;
+  try {
+    return await savePhaseActionInner(phasePayload, phaseEditingLabel);
+  } finally {
+    phaseSaveInProgress = false;
+    // Se o salvamento foi cancelado ou falhou antes da recarga final, aplica
+    // a recarga que ficou suspensa.
+    if (refreshDeferredDuringSave) {
+      refreshDeferredDuringSave = false;
+      scheduleDashboardRefresh("deferred_after_phase_save", 40);
+    }
+  }
+}
+
+async function savePhaseActionInner(phasePayload, phaseEditingLabel = null) {
   const project = get(projectStore);
   if (!project?.id) throw new Error('Abra um projeto antes de salvar fases.');
 
@@ -1783,6 +1819,8 @@ export async function savePhaseAction(phasePayload, phaseEditingLabel = null) {
   isPhasePanelOpenStore.set(false);
   editingPhaseStore.set(null);
   await loadDashboardState(true, { projectId: project.id });
+  // A recarga acima já leu tudo do servidor depois das gravações.
+  refreshDeferredDuringSave = false;
   return { cancelled: false, result: saveResult };
 }
 

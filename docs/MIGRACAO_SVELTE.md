@@ -98,3 +98,4 @@ A aba Visão Geral, que tinha saído desta branch, voltou (`views/OverviewView.s
 - A escolha do interruptor "Bloquear novas fases" fica salva no `localStorage`.
 - Exclusão sempre pede critério, inclusive ao trocar a categoria pelo modal de edição e ao mover artigos entre categorias.
 - Artigo sem classificação em nenhuma fase aparece como "Sem categoria" em todas as telas (gráfico, artigos recentes e aba Artigos).
+- Recargas do dashboard: só a recarga mais recente atualiza a tela, e projeto e artigos são publicados juntos. Enquanto uma fase é salva, as recargas disparadas por eventos do `chrome.storage` ficam suspensas e o salvamento faz uma recarga única no fim.
