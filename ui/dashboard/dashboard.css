@@ -4666,6 +4666,22 @@ a.phaseArchiveArticleTitle:hover{color:#146fd1;text-decoration:underline}
   font-weight:800;
   white-space:nowrap;
 }
+/* Critério de exclusão exibido nos cartões da triagem da fase (2a52593). */
+.phaseArchiveCriterionBadge{
+  display:inline-flex;
+  align-items:center;
+  max-width:280px;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  border:1px solid var(--red-border);
+  border-radius:999px;
+  padding:3px 8px;
+  background:var(--red-light);
+  color:var(--red-dark);
+  font-size:10px;
+  font-weight:700;
+  white-space:nowrap;
+}
 .phaseArchiveReviewBadge--reviewed{
   background:#e7f7ee;
   border-color:#9bd8b4;
@@ -5258,6 +5274,17 @@ a.phaseArchiveArticleTitle:hover{color:#146fd1;text-decoration:underline}
   align-items: center;
   justify-content: center;
   transition: color 0.15s ease;
+}
+
+.criterionChipEditInput {
+  min-width: 180px;
+  max-width: 320px;
+  padding: 2px 6px;
+  border: 1px solid var(--blue-border);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-primary);
 }
 
 .criterionChipRemoveBtn:hover {

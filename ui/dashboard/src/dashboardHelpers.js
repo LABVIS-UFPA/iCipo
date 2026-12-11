@@ -9,6 +9,7 @@ import {
   hashId,
   parseBooleanTags,
   cleanPaperTags,
+  slugify,
 } from '../../../core/utils.mjs';
 
 export {
@@ -22,6 +23,7 @@ export {
   hashId,
   parseBooleanTags,
   cleanPaperTags,
+  slugify,
 };
 
 
@@ -634,6 +636,17 @@ export function canDeletePhaseLabel(label, phases = [], activePhaseLabel = "") {
   return activeIndex >= 0 && phaseIndex >= activeIndex;
 }
 
+// Restrição de criação de fases (commit faa85cc da main): com o bloqueio
+// ligado, uma nova fase só pode ser criada depois que a fase ativa for
+// concluída. A primeira fase do projeto nunca é bloqueada.
+export function isPhaseCreationBlocked(phases = [], activePhaseLabel = "", locked = true) {
+  const list = Array.isArray(phases) ? phases : [];
+  if (!locked || list.length === 0) return false;
+  const activePhase = list.find(phase => phase?.label === activePhaseLabel);
+  const activePhaseCompleted = !activePhase || isPhaseCompleted(activePhase);
+  return !activePhaseCompleted;
+}
+
 export function isReorderablePlannedPhase(label, phases = [], activePhaseLabel = "") {
   return canDeletePhaseLabel(label, phases, activePhaseLabel);
 }
@@ -791,7 +804,12 @@ export const DEFAULT_TUTORIAL_CATEGORIES = Object.freeze([
     description: "Artigos que não atendem aos critérios da fase e não devem seguir na progressão.",
     color: "#EF4444",
     metricType: "excluded",
-    criteria: [],
+    // Exemplos de critérios de exclusão (commit 2a52593 da main).
+    criteria: [
+      "Não tem imagem representativa",
+      "Não apresenta testes de utilizador",
+      "Fora do tema da pesquisa",
+    ],
   },
   {
     title: "Pendente",
@@ -993,6 +1011,41 @@ export function setPaperReviewedForPhase(paper, phaseLabel, reviewed) {
   return { ...paper, classifications, reviewed };
 }
 
+// Herança de artigos ao criar uma fase (commits ef1fde6 e d278f93 da main).
+// Lista os artigos incluídos na fase de origem que o modal de revisão mostra:
+// os que já tinham chegado por herança e os que já estão revisados nela.
+// `reviewed` indica se o artigo chega à nova fase já marcado como revisado.
+export function getInheritanceReviewCandidates(papers = [], sourcePhaseLabel = "") {
+  if (!sourcePhaseLabel) return [];
+  const candidates = [];
+  const seen = new Set();
+  for (const paper of Array.isArray(papers) ? papers : []) {
+    if (!paper || (!paper.id && paper.id !== 0)) continue;
+    const key = String(paper.id);
+    if (seen.has(key)) continue;
+    const classification = getPaperClassificationForPhase(paper, sourcePhaseLabel);
+    if (!classification) continue;
+    const outcome = normalizeMetricType(classification.outcome ?? paper.status, "pending");
+    if (outcome !== "included") continue;
+    const reviewed = isReviewedComplete(getPaperReviewedForPhase(paper, sourcePhaseLabel));
+    const inheritedInSourcePhase = isInheritedPhaseClassification(classification)
+      || paper.phaseLabel !== sourcePhaseLabel;
+    if (!inheritedInSourcePhase && !reviewed) continue;
+    seen.add(key);
+    candidates.push({ id: key, paper, reviewed });
+  }
+  return candidates;
+}
+
+// Mapa { [paperId]: boolean } enviado ao servidor como
+// `inheritedPaperReviewStatus` (vira `reviewDecisions` no storage).
+export function buildInheritedPaperReviewStatus(candidates = [], selectedIds = []) {
+  const selected = new Set((Array.isArray(selectedIds) ? selectedIds : []).map(String));
+  return Object.fromEntries(
+    (Array.isArray(candidates) ? candidates : []).map(item => [String(item.id), selected.has(String(item.id))])
+  );
+}
+
 // O artigo foi incluído na própria fase (não herdado)? Usado para pedir confirmação
 // antes de iniciar o Snowballing a partir dele (commit 66b7bb2 da main).
 export function wasPaperIncludedInPhase(paper, phaseLabel) {
@@ -1011,10 +1064,59 @@ export function getCriterionForClassification(classification, category) {
   if (snapshot?.title) return snapshot;
   const criterionId = classification.criterionId;
   if (!criterionId) return null;
-  const criterion = (Array.isArray(category?.criteria) ? category.criteria : [])
-    .map(item => typeof item === "string" ? { label: item, title: item, version: 1 } : item)
-    .find(item => item?.id === criterionId || item?.label === criterionId);
+  const criterion = getExclusionCriteriaOptions(category)
+    .find(item => item.id === criterionId || item.label === criterionId || item.title === criterionId);
   return criterion?.title ? { title: criterion.title, version: criterion.version || 1 } : null;
+}
+
+// --- Critérios de exclusão (commit 2a52593 da main) ---
+// Os critérios de uma categoria podem ser textos (formato antigo) ou objetos
+// { id, title, label, version }. Os helpers abaixo tratam os dois formatos.
+
+export function getCriterionTitle(item) {
+  if (typeof item === "string") return item.trim();
+  return String(item?.title || item?.label || "").trim();
+}
+
+export function getExclusionCriterionId(category, item) {
+  if (typeof item === "string") return `ce-${category?.label || ""}-${slugify(item)}`;
+  return item?.id || item?.label || `ce-${category?.label || ""}-${slugify(item?.title || "")}`;
+}
+
+// Lista normalizada { id, title, version } dos critérios da categoria.
+export function getExclusionCriteriaOptions(category) {
+  const criteria = Array.isArray(category?.criteria) ? category.criteria : [];
+  return criteria
+    .map(item => ({
+      ...(typeof item === "string" ? {} : item),
+      id: getExclusionCriterionId(category, item),
+      title: getCriterionTitle(item),
+      version: (typeof item === "object" && item?.version) || 1,
+    }))
+    .filter(item => item.title);
+}
+
+export function getExclusionCriterion(category, criterionId) {
+  if (!criterionId) return null;
+  return getExclusionCriteriaOptions(category).find(item => item.id === criterionId) || null;
+}
+
+export function hasCriterionWithTitle(criteria = [], title = "", ignoreIndex = -1) {
+  const normalized = String(title || "").trim().toLowerCase();
+  if (!normalized) return false;
+  return (Array.isArray(criteria) ? criteria : []).some((item, index) => (
+    index !== ignoreIndex && getCriterionTitle(item).toLowerCase() === normalized
+  ));
+}
+
+// Novo critério estruturado, no mesmo formato que a main grava na categoria.
+export function createExclusionCriterion(category, title) {
+  const cleanTitle = String(title || "").trim();
+  return {
+    id: `ce-${category?.label || ""}-${slugify(cleanTitle)}`,
+    title: cleanTitle,
+    version: 1,
+  };
 }
 
 export function paperBelongsToPhase(paper, phaseLabel) {
@@ -1185,6 +1287,8 @@ export function removePaperClassificationFromActivePhase(paper, activePhaseLabel
       .filter(Boolean)
   );
   const tags = cleanPaperTags(paper.tags, projectCategories);
+  // Corrige referência indefinida: a categoria vem da classificação restante.
+  const categoryLabel = latestClassification?.categoryLabel || null;
 
   return {
     ...paper,
@@ -1231,7 +1335,7 @@ export function findPaperIndexForBulk(collection, paper) {
   ));
 }
 
-export function createBulkClassifiedPaper(previousPaper, category, phaseLabel, classifiedAt, projectCategories = [], phaseTags = []) {
+export function createBulkClassifiedPaper(previousPaper, category, phaseLabel, classifiedAt, projectCategories = [], phaseTags = [], criterion = null) {
   const metricType = normalizeCategoryMetricType(
     category?.metricType,
     inferMetricTypeFromCategory(category)
@@ -1284,11 +1388,20 @@ export function createBulkClassifiedPaper(previousPaper, category, phaseLabel, c
       category: category.label,
       metricType,
       phaseLabel,
+      ...(metricType === "excluded" && criterion ? {
+        criterionId: criterion.id || criterion.label,
+        criterionTitle: criterion.title || criterion.label,
+      } : {}),
       previousCategory: previousPaper?.categoryLabel || null,
       previousStatus: normalizeMetricType(previousPaper?.status, "pending"),
       source: "articles_toolbar",
     },
   });
+
+  // O critério só vale para exclusões: ao reclassificar como incluído ou
+  // pendente, o critério anterior deixa de valer para a fase.
+  const { criterionId: _oldCriterionId, criterionSnapshot: _oldCriterionSnapshot, ...basePhaseClassification } = previousPhaseClassification;
+  const keepPreviousCriterion = metricType === "excluded" && !criterion;
 
   return {
     ...previousPaper,
@@ -1301,10 +1414,17 @@ export function createBulkClassifiedPaper(previousPaper, category, phaseLabel, c
     classifications: {
       ...classifications,
       [phaseLabel]: {
-        ...previousPhaseClassification,
+        ...(keepPreviousCriterion ? previousPhaseClassification : basePhaseClassification),
         phaseLabel,
         categoryLabel: category.label,
         outcome: metricType,
+        ...(metricType === "excluded" && criterion ? {
+          criterionId: criterion.id || criterion.label,
+          criterionSnapshot: {
+            title: criterion.title || criterion.label,
+            version: criterion.version || 1,
+          },
+        } : {}),
         classifiedAt,
         inherited: inheritedInCurrentPhase,
         entryType,

@@ -29,7 +29,16 @@ import {
   cleanPaperTags,
   getPaperReviewedForPhase,
   setPaperReviewedForPhase,
-  wasPaperIncludedInPhase
+  wasPaperIncludedInPhase,
+  getExclusionCriterion,
+  createExclusionCriterion,
+  hasCriterionWithTitle,
+  getPaperClassificationForPhase,
+  isInheritedPhaseClassification,
+  normalizeMetricType,
+  getInheritanceReviewCandidates,
+  buildInheritedPaperReviewStatus,
+  isPhaseCreationBlocked
 } from './dashboardHelpers.js';
 
 
@@ -224,8 +233,10 @@ export const articleTutorialRequiredStore = writable(false);
 export const serverStatusStore = writable('Conectado');
 
 export const activePhaseLabelStore = derived(projectStore, ($project) => {
+  // Fallback para a última fase quando todas estão concluídas (ef1fde6).
   return $project.activePhaseLabel
     || $project.phases?.find(phase => !phase?.completed)?.label
+    || $project.phases?.at?.(-1)?.label
     || null;
 });
 
@@ -355,10 +366,24 @@ async function fetchOverviewContext(project, consolidatedPapers) {
   };
 }
 
-export async function loadDashboardState(silent = false) {
+// Recarrega o projeto depois de mexer em fases (commit 5dfeb6f da main):
+// lê o projeto atual do disco (load_project) e, se falhar, o projeto ativo.
+async function loadProjectForDashboard(projectId = null) {
+  if (projectId) {
+    try {
+      const fresh = await storage.loadProject(projectId);
+      if (fresh && fresh.id) return fresh;
+    } catch (err) {
+      console.warn('Não foi possível recarregar o projeto atual; usando o projeto ativo.', err);
+    }
+  }
+  return storage.getActiveProject();
+}
+
+export async function loadDashboardState(silent = false, { projectId = null } = {}) {
   if (!silent) accessStateStore.set('loading');
   try {
-    const res = await storage.getActiveProject();
+    const res = await loadProjectForDashboard(projectId);
     if (!res || !res.id) {
       accessStateStore.set('project-required');
       phaseCreationRequiredStore.set(false);
@@ -1080,7 +1105,9 @@ export function requestPaperBulkOutcomeAction(outcome, targetPhaseLabel = null) 
     return;
   }
 
-  if (matchingCategories.length === 1) {
+  // Exclusões sempre passam pelo modal: o critério de exclusão é obrigatório
+  // (commit 2a52593 da main), mesmo quando há uma única categoria.
+  if (matchingCategories.length === 1 && normalizedOutcome !== "excluded") {
     applyPaperBulkCategoryAction(matchingCategories[0], normalizedOutcome, targetPhase.label);
     return;
   }
@@ -1094,7 +1121,60 @@ export function requestPaperBulkOutcomeAction(outcome, targetPhaseLabel = null) 
   isBulkCategoryModalOpenStore.set(true);
 }
 
-export async function applyPaperBulkCategoryAction(category, requestedOutcome, targetPhaseLabel = null) {
+// Confirma a exclusão escolhida no modal: usa um critério existente da
+// categoria ou cria um novo (gravado na categoria do projeto) antes de excluir.
+export async function confirmPaperExclusionAction({
+  categoryLabel,
+  criterionId = null,
+  newCriterionTitle = "",
+  targetPhaseLabel = null,
+} = {}) {
+  const rawProject = get(projectStore);
+  const modalData = get(bulkCategoryModalStore);
+  const allowedCategories = Array.isArray(modalData?.categories) ? modalData.categories : [];
+  const category = allowedCategories.find(item => item.label === categoryLabel)
+    || (Array.isArray(rawProject?.categories) ? rawProject.categories : []).find(item => item.label === categoryLabel);
+  if (!category) {
+    return { ok: false, field: "category", message: "Selecione a categoria de exclusão." };
+  }
+
+  let criterion = null;
+  if (criterionId === "__new__" || (!criterionId && newCriterionTitle)) {
+    const title = String(newCriterionTitle || "").trim();
+    if (!title) {
+      return { ok: false, field: "newCriterion", message: "Informe o nome do novo critério." };
+    }
+    const projectCategory = (Array.isArray(rawProject?.categories) ? rawProject.categories : [])
+      .find(item => item.label === category.label) || category;
+    const currentCriteria = Array.isArray(projectCategory.criteria) ? projectCategory.criteria : [];
+    if (hasCriterionWithTitle(currentCriteria, title)) {
+      return { ok: false, field: "newCriterion", message: "Esse critério já existe nesta categoria." };
+    }
+    criterion = createExclusionCriterion(projectCategory, title);
+    const nextCriteria = [...currentCriteria, criterion];
+    try {
+      const projectInstance = rawProject instanceof Project ? rawProject : Project.fromJSON(rawProject);
+      projectInstance.updateCategory(projectCategory.label, { ...projectCategory, criteria: nextCriteria });
+      const result = await storage.saveProject(projectInstance);
+      if (result?.status === "error") throw new Error(result.message || "Não foi possível salvar o critério.");
+      projectStore.set(projectInstance);
+    } catch (error) {
+      console.warn("save exclusion criterion failed", error);
+      return { ok: false, field: "newCriterion", message: error?.message || "Não foi possível salvar o novo critério." };
+    }
+  } else {
+    criterion = getExclusionCriterion(category, criterionId);
+  }
+
+  if (!criterion) {
+    return { ok: false, field: "criterion", message: "Selecione um critério de exclusão." };
+  }
+
+  await applyPaperBulkCategoryAction(category, "excluded", targetPhaseLabel, criterion);
+  return { ok: true };
+}
+
+export async function applyPaperBulkCategoryAction(category, requestedOutcome, targetPhaseLabel = null, criterion = null) {
   const project = get(projectStore);
   const phases = Array.isArray(project.phases) ? project.phases : [];
   const targetPhase = targetPhaseLabel
@@ -1103,6 +1183,11 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
 
   if (!targetPhase || isPhaseCompleted(targetPhase)) {
     showNotice("A fase não está disponível para classificação.", "warning");
+    return;
+  }
+
+  if (normalizeCategoryMetricType(requestedOutcome, "pending") === "excluded" && !criterion) {
+    showNotice("Selecione o critério de exclusão antes de excluir os artigos.", "warning");
     return;
   }
 
@@ -1149,7 +1234,8 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
         targetPhase.label,
         classifiedAt,
         project.categories,
-        phaseTags
+        phaseTags,
+        criterion
       );
       const paperKey = String(nextPaper.id);
       if (processedIds.has(paperKey)) continue;
@@ -1210,8 +1296,11 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
     const copy = PAPER_BULK_ACTION_COPY[normalizedOutcome] || PAPER_BULK_ACTION_COPY.pending;
     const quantity = changedPapers.length;
     const resultText = quantity === 1 ? copy.singular : copy.plural;
+    const criterionText = normalizedOutcome === "excluded" && criterion?.title
+      ? ` (critério: “${criterion.title}”)`
+      : "";
     setBulkStatus(
-      `${quantity} artigo${quantity === 1 ? "" : "s"} ${resultText} com a categoria “${category.title || category.label}”.`,
+      `${quantity} artigo${quantity === 1 ? "" : "s"} ${resultText} com a categoria “${category.title || category.label}”${criterionText}.`,
       "success"
     );
   } catch (error) {
@@ -1426,9 +1515,85 @@ export const expandedCompletedPhaseStore = writable(null);
 export const editingPhaseStore = writable(null);
 export const isPhasePanelOpenStore = writable(false);
 
+// Bloqueio de novas fases (commit faa85cc da main). Ligado por padrão, como na
+// main; a escolha fica salva no navegador para não voltar a cada recarga.
+const PHASE_CREATION_LOCK_KEY = 'icipo:phaseCreationLocked';
+function getSavedPhaseCreationLock() {
+  try {
+    const saved = localStorage.getItem(PHASE_CREATION_LOCK_KEY);
+    return saved === null ? true : saved !== 'false';
+  } catch {
+    return true;
+  }
+}
+export const phaseCreationLockedStore = writable(getSavedPhaseCreationLock());
+export function setPhaseCreationLocked(locked) {
+  const value = Boolean(locked);
+  phaseCreationLockedStore.set(value);
+  try { localStorage.setItem(PHASE_CREATION_LOCK_KEY, String(value)); } catch {}
+}
+export const phaseCreationBlockedStore = derived(
+  [projectStore, phaseCreationLockedStore],
+  ([$project, $locked]) => isPhaseCreationBlocked($project?.phases, $project?.activePhaseLabel, $locked)
+);
+
 export function openPhasePanel(phase = null) {
+  if (!phase && get(phaseCreationBlockedStore)) {
+    showNotice('Conclua a fase ativa para adicionar uma nova fase. Para planejar fases futuras antes disso, desligue “Bloquear novas fases”.', 'warning');
+    return false;
+  }
   editingPhaseStore.set(phase);
   isPhasePanelOpenStore.set(true);
+  return true;
+}
+
+// Modal de revisão dos artigos herdados (commits ef1fde6, d278f93 e 7225973 da
+// main). Ao criar uma fase, o usuário escolhe quais artigos herdados chegam à
+// nova fase com o selo "Revisado". O modal devolve uma Promise: os ids marcados
+// ou null (cancelar). Um único resolve por abertura evita gravações duplicadas.
+// inheritanceReviewModalStore: { candidates, sourcePhaseLabel, newPhaseTitle, resolve }
+export const inheritanceReviewModalStore = writable(null);
+
+function openInheritanceReviewModal(data = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    inheritanceReviewModalStore.set({
+      ...data,
+      resolve: (value) => {
+        if (settled) return;
+        settled = true;
+        inheritanceReviewModalStore.set(null);
+        resolve(value);
+      }
+    });
+  });
+}
+
+export function resolveInheritanceReviewModal(value = null) {
+  const current = get(inheritanceReviewModalStore);
+  if (current && typeof current.resolve === 'function') current.resolve(value);
+  else inheritanceReviewModalStore.set(null);
+}
+
+// Junta os artigos do servidor com os da tela antes de calcular a herança,
+// como a main faz em btnSavePhase (listPapers + svat_papers).
+async function getFreshPapersForInheritance(project) {
+  const byId = new Map();
+  for (const paper of get(papersStore)) {
+    if (paper?.id || paper?.id === 0) byId.set(String(paper.id), paper);
+  }
+  try {
+    const response = await storage.listPapers(project.id);
+    const persisted = Array.isArray(response) ? response : (Array.isArray(response?.data) ? response.data : []);
+    for (const paper of persisted) {
+      if (!paper?.id && paper?.id !== 0) continue;
+      const key = String(paper.id);
+      byId.set(key, byId.has(key) ? mergeOverviewPaper(byId.get(key), paper) : paper);
+    }
+  } catch (error) {
+    console.warn('Não foi possível atualizar os artigos antes da herança.', error);
+  }
+  return [...byId.values()];
 }
 
 export function closePhasePanel() {
@@ -1456,6 +1621,28 @@ export async function savePhaseAction(phasePayload, phaseEditingLabel = null) {
     tags: finalTags,
   };
 
+  if (!phaseEditingLabel) {
+    // O servidor herda os artigos incluídos da última fase do plano
+    // (storage.savePhase → inheritIncludedPapersForNewPhase). O modal usa a
+    // mesma fase de origem para que as decisões valham para esses artigos.
+    const phases = Array.isArray(project.phases) ? project.phases : [];
+    const sourcePhase = phases.at(-1) || null;
+    if (sourcePhase) {
+      const freshPapers = await getFreshPapersForInheritance(project);
+      const candidates = getInheritanceReviewCandidates(freshPapers, sourcePhase.label);
+      if (candidates.length > 0) {
+        const selectedIds = await openInheritanceReviewModal({
+          candidates,
+          sourcePhaseLabel: sourcePhase.label,
+          sourcePhaseTitle: sourcePhase.title || sourcePhase.label,
+          newPhaseTitle: payload.title || '',
+        });
+        if (selectedIds === null) return { cancelled: true };
+        payload.inheritedPaperReviewStatus = buildInheritedPaperReviewStatus(candidates, selectedIds);
+      }
+    }
+  }
+
   let saveResult;
   if (phaseEditingLabel) {
     saveResult = await storage.updatePhase(project.id, phaseEditingLabel, payload);
@@ -1463,10 +1650,29 @@ export async function savePhaseAction(phasePayload, phaseEditingLabel = null) {
     saveResult = await storage.savePhase(project.id, payload);
     phaseCreationRequiredStore.set(false);
   }
+  delete payload.inheritedPaperReviewStatus;
 
   const targetLabel = phaseEditingLabel || saveResult?.data?.label || payload.label;
-  const projectCategories = Array.isArray(project.categories) ? project.categories : [];
-  const targetPhase = (Array.isArray(project.phases) ? project.phases : []).find(p => p.label === targetLabel) || payload;
+  // Sincroniza as tags da fase nos artigos dela. Usa o projeto e os artigos
+  // recém-lidos do servidor: a cópia da tela é anterior ao salvamento e,
+  // ao criar uma fase, sobrescreveria as classificações herdadas que o
+  // servidor acabou de gravar.
+  let freshProject = project;
+  try {
+    freshProject = (await storage.loadProject(project.id)) || project;
+  } catch (e) {
+    console.warn('Não foi possível reler o projeto após salvar a fase:', e);
+  }
+  let freshPapers = [];
+  try {
+    const response = await storage.listPapers(project.id);
+    freshPapers = Array.isArray(response) ? response : (Array.isArray(response?.data) ? response.data : []);
+  } catch (e) {
+    console.warn('Não foi possível reler os artigos após salvar a fase:', e);
+  }
+  const projectCategories = Array.isArray(freshProject.categories) ? freshProject.categories : [];
+  const freshPhases = Array.isArray(freshProject.phases) ? freshProject.phases : [];
+  const targetPhase = freshPhases.find(p => p.label === targetLabel) || payload;
   const phasePaperIds = new Set([
     ...(Array.isArray(targetPhase?.papers?.new) ? targetPhase.papers.new : []),
     ...(Array.isArray(targetPhase?.papers?.selected) ? targetPhase.papers.selected : []),
@@ -1475,33 +1681,39 @@ export async function savePhaseAction(phasePayload, phaseEditingLabel = null) {
     ...(Array.isArray(targetPhase?.papers?.inheritedAccumulated) ? targetPhase.papers.inheritedAccumulated : []),
   ].map(String));
 
-  const papers = get(papersStore);
-  for (const paper of papers) {
-    const paperId = String(paper.id || '');
+  for (const paper of freshPapers) {
+    const paperId = String(paper?.id ?? '');
+    if (!paperId) continue;
     const belongs = paper.phaseLabel === targetLabel
       || (paper.classifications && paper.classifications[targetLabel])
-      || (paperId && phasePaperIds.has(paperId))
-      || ((project.phases?.length || 0) <= 1);
+      || phasePaperIds.has(paperId)
+      || freshPhases.length <= 1;
+    if (!belongs) continue;
 
-    if (belongs) {
-      const cleanExisting = cleanPaperTags(paper.tags, projectCategories);
-      const merged = [...new Set([...cleanExisting, ...finalTags])];
-      paper.tags = merged;
-      if (!paper.phaseLabel && targetLabel) {
-        paper.phaseLabel = targetLabel;
-      }
-      paper.updatedAt = new Date().toISOString();
-      try {
-        await storage.savePaper(paper);
-      } catch (e) {
-        console.warn('Erro ao sincronizar tags da fase no artigo:', e);
-      }
+    const currentTags = Array.isArray(paper.tags) ? paper.tags : [];
+    const cleanExisting = cleanPaperTags(currentTags, projectCategories);
+    const merged = [...new Set([...cleanExisting, ...finalTags])];
+    const needsPhaseLabel = !paper.phaseLabel && targetLabel;
+    const tagsChanged = merged.length !== currentTags.length || merged.some((tag, i) => tag !== currentTags[i]);
+    if (!tagsChanged && !needsPhaseLabel) continue;
+
+    const nextPaper = {
+      ...paper,
+      tags: merged,
+      ...(needsPhaseLabel ? { phaseLabel: targetLabel } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await storage.savePaper(nextPaper);
+    } catch (e) {
+      console.warn('Erro ao sincronizar tags da fase no artigo:', e);
     }
   }
 
   isPhasePanelOpenStore.set(false);
   editingPhaseStore.set(null);
-  await loadDashboardState(true);
+  await loadDashboardState(true, { projectId: project.id });
+  return { cancelled: false, result: saveResult };
 }
 
 export async function togglePhaseCategoryAction(phaseLabel, categoryLabel) {
@@ -1548,7 +1760,12 @@ export async function deletePhaseAction(phaseLabel) {
   if (!project?.id) throw new Error('Abra um projeto antes de excluir fases.');
 
   await storage.deletePhase(project.id, phaseLabel);
-  await loadDashboardState();
+  // Limpa o que apontava para a fase removida antes de recarregar (5dfeb6f/6c3affd).
+  if (get(expandedCompletedPhaseStore) === phaseLabel) expandedCompletedPhaseStore.set(null);
+  if (get(paperPhaseFilterStore) === phaseLabel) paperPhaseFilterStore.set('active');
+  if (get(overviewMetricScopeStore) === phaseLabel) overviewMetricScopeStore.set('all');
+  selectedPaperIdsStore.set(new Set());
+  await loadDashboardState(true, { projectId: project.id });
 }
 
 export async function setActivePhaseAction(phaseLabel) {

@@ -21,7 +21,10 @@
     normalizeCategoryMetricType,
     inferMetricTypeFromCategory,
     isDefaultCategory,
-    getPapersForCategory
+    getPapersForCategory,
+    getCriterionTitle,
+    hasCriterionWithTitle,
+    slugify
   } from '../dashboardHelpers.js';
 
   const PRESET_COLORS = [
@@ -157,17 +160,70 @@
     color = event.target.value.toUpperCase();
   }
 
+  // Critérios podem ser textos (formato antigo) ou objetos { id, title, version }
+  // criados durante a exclusão de artigos (commit 2a52593 da main).
+  let editingCriterionIndex = -1;
+  let editingCriterionText = '';
+
   function addCriterion() {
     const text = newCriterion.trim();
     if (!text) return;
-    if (!criteria.includes(text)) {
-      criteria = [...criteria, text];
+    if (hasCriterionWithTitle(criteria, text)) {
+      showNotice('Este critério já foi adicionado à categoria.', 'warning');
+      return;
     }
+    criteria = [...criteria, text];
     newCriterion = '';
   }
 
   function removeCriterion(index) {
     criteria = criteria.filter((_, i) => i !== index);
+    if (editingCriterionIndex === index) editingCriterionIndex = -1;
+  }
+
+  function startEditCriterion(index) {
+    editingCriterionIndex = index;
+    editingCriterionText = getCriterionTitle(criteria[index]);
+  }
+
+  function cancelEditCriterion() {
+    editingCriterionIndex = -1;
+    editingCriterionText = '';
+  }
+
+  function commitEditCriterion() {
+    const index = editingCriterionIndex;
+    if (index < 0) return;
+    const nextValue = editingCriterionText.trim();
+    const current = criteria[index];
+    if (!nextValue || nextValue === getCriterionTitle(current)) {
+      cancelEditCriterion();
+      return;
+    }
+    if (hasCriterionWithTitle(criteria, nextValue, index)) {
+      showNotice('Este critério já foi adicionado à categoria.', 'warning');
+      return;
+    }
+    // Critérios estruturados mantêm o id: as exclusões já gravadas continuam
+    // exibindo o título salvo no momento da decisão (criterionSnapshot).
+    criteria = criteria.map((item, i) => {
+      if (i !== index) return item;
+      return typeof item === 'string'
+        ? nextValue
+        : { ...item, title: nextValue, label: slugify(nextValue) };
+    });
+    cancelEditCriterion();
+  }
+
+  function handleEditCriterionKeydown(event) {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commitEditCriterion();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelEditCriterion();
+    }
   }
 
   function handleCriterionKeydown(event) {
@@ -201,7 +257,7 @@
 
     // Se houver algum critério digitado no campo de texto mas não adicionado, adiciona
     const pendingCriterion = newCriterion.trim();
-    if (pendingCriterion && !criteria.includes(pendingCriterion)) {
+    if (pendingCriterion && !hasCriterionWithTitle(criteria, pendingCriterion)) {
       criteria = [...criteria, pendingCriterion];
       newCriterion = '';
     }
@@ -535,9 +591,30 @@
             {#if criteria.length === 0}
               <div class="categoryEmptyCriteria">Nenhum critério específico cadastrado. Digite acima e clique em Adicionar.</div>
             {:else}
-              {#each criteria as criterion, index (criterion + index)}
-                <div class="categoryCriterionChip" title={criterion}>
-                  <span class="criterionChipText">{criterion}</span>
+              {#each criteria as criterion, index (getCriterionTitle(criterion) + index)}
+                <div class="categoryCriterionChip" title={getCriterionTitle(criterion)}>
+                  {#if editingCriterionIndex === index}
+                    <!-- svelte-ignore a11y-autofocus -->
+                    <input
+                      class="criterionChipEditInput"
+                      aria-label="Editar critério"
+                      bind:value={editingCriterionText}
+                      on:keydown={handleEditCriterionKeydown}
+                      on:blur={commitEditCriterion}
+                      autofocus
+                    />
+                  {:else}
+                    <span class="criterionChipText">{getCriterionTitle(criterion)}</span>
+                    <button
+                      type="button"
+                      class="criterionChipRemoveBtn"
+                      title="Editar critério"
+                      on:click={() => startEditCriterion(index)}
+                      aria-label="Editar critério"
+                    >
+                      ✎
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="criterionChipRemoveBtn"

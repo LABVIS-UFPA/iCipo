@@ -14,7 +14,8 @@
     inferMetricTypeFromCategory,
     normalizeStr,
     isPaperLockedInActivePhase,
-    isReviewedComplete
+    isReviewedComplete,
+    getCriterionForClassification
   } from '../dashboardHelpers.js';
   import {
     projectStore,
@@ -225,6 +226,16 @@
       color: normalizeHexColor(matched?.color, '#2eae6c'),
       name: matched?.title || matched?.label || 'Pendente'
     };
+  }
+
+  // Critério de exclusão gravado na decisão desta fase (commit 2a52593 da main).
+  function getRecordCriterion(record) {
+    const classification = record?.classification && Object.keys(record.classification).length
+      ? record.classification
+      : null;
+    if (!classification || normalizeMetricType(classification.outcome, 'pending') !== 'excluded') return null;
+    const category = categories.find(cat => cat.label === (classification.categoryLabel || record.categoryLabel)) || null;
+    return getCriterionForClassification({ ...classification, outcome: 'excluded' }, category);
   }
 
   // Selo de revisão por fase (d278f93): Revisado / Pausado / Não revisado.
@@ -564,6 +575,7 @@
               {@const catInfo = getCategoryInfo(record)}
               {@const outcomeInfo = getOutcomeInfo(record)}
               {@const reviewInfo = getReviewInfo(record)}
+              {@const criterion = getRecordCriterion(record)}
               {@const isSnowballActive = $currentSnowballParentIdStore === String(record.paper?.id)}
               {@const paperId = record.paper?.id}
               {@const isLocked = Boolean(record.inherited || isPaperLockedInActivePhase(record.paper, activePhaseObj?.label))}
@@ -606,6 +618,9 @@
                     <span>{outcomeInfo.label}</span>
                   </span>
                   <span class="phaseArchiveReviewBadge {reviewInfo.cls} phaseTableReviewBadge" title={reviewInfo.title}>{reviewInfo.label}</span>
+                  {#if criterion?.title}
+                    <small class="paperCriterionCell" title="Critério de exclusão">{criterion.title}</small>
+                  {/if}
                 </td>
 
                 <td class="phaseTableCellCategory">
@@ -721,6 +736,7 @@
           {@const catInfo = getCategoryInfo(record)}
           {@const outcomeInfo = getOutcomeInfo(record)}
           {@const reviewInfo = getReviewInfo(record)}
+          {@const criterion = getRecordCriterion(record)}
           {@const authors = getPaperAuthorsText(record.paper)}
           {@const year = extractPaperYear(record.paper)}
           {@const venue = record.paper?.venue || record.paper?.journal || record.paper?.publisher}
@@ -746,6 +762,9 @@
                 </span>
 
                 <span class="phaseArchiveReviewBadge {reviewInfo.cls}" title={reviewInfo.title}>{reviewInfo.label}</span>
+                {#if criterion?.title}
+                  <span class="phaseArchiveCriterionBadge" title="Critério de exclusão">Critério: {criterion.title}</span>
+                {/if}
               </div>
 
               <div class="phaseCardTopRight">

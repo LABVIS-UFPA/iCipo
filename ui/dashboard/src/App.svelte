@@ -12,6 +12,7 @@
   import PaperEditModal from "./components/PaperEditModal.svelte";
   import PaperHistoryModal from "./components/PaperHistoryModal.svelte";
   import PaperBulkCategoryModal from "./components/PaperBulkCategoryModal.svelte";
+  import InheritanceReviewModal from "./components/InheritanceReviewModal.svelte";
   import SnowballStartModal from "./components/SnowballStartModal.svelte";
   import SnowballStopModal from "./components/SnowballStopModal.svelte";
   import CategoryMigrationModal from "./components/CategoryMigrationModal.svelte";
@@ -137,6 +138,7 @@
   <PaperEditModal />
   <SnowballStartModal />
   <SnowballStopModal />
+  <InheritanceReviewModal />
   <CategoryMigrationModal />
   <CategoryTransferModal />
 

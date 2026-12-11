@@ -4,13 +4,21 @@
     activePhaseLabelStore,
     openPhasePanel,
     reorderPhasesAction,
-    showNotice
+    showNotice,
+    phaseCreationLockedStore,
+    phaseCreationBlockedStore,
+    setPhaseCreationLocked
   } from '../dashboardStore.js';
   import PhaseCard from '../components/PhaseCard.svelte';
 
   $: project = $projectStore || {};
   $: phases = Array.isArray(project.phases) ? project.phases : [];
   $: activePhaseLabel = $activePhaseLabelStore;
+  // Restrição de novas fases (commit faa85cc da main).
+  $: creationBlocked = $phaseCreationBlockedStore;
+  $: addPhaseTitle = creationBlocked
+    ? 'Conclua a fase ativa para adicionar uma nova fase'
+    : (phases.length ? 'Adicionar uma fase planejada ao plano de pesquisa' : 'Adicionar a primeira fase');
 
   let flowContainerEl;
 
@@ -72,6 +80,8 @@
         id="btnShowAddPhase"
         class="btn btn-primary"
         type="button"
+        disabled={creationBlocked}
+        title={addPhaseTitle}
         on:click={handleAddPhase}
       >
         <svg class="academicSvg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -80,6 +90,22 @@
         </svg>
         <span>Adicionar nova fase</span>
       </button>
+      {#if creationBlocked}
+        <span class="phaseCreationBlockedHint" role="status">Conclua a fase ativa para adicionar uma nova fase.</span>
+      {/if}
+      <label
+        class="phaseCreationToggle"
+        title="Com o bloqueio ligado, novas fases só podem ser criadas depois que a fase ativa for concluída."
+      >
+        <span>Bloquear novas fases</span>
+        <input
+          id="phaseCreationToggle"
+          type="checkbox"
+          checked={$phaseCreationLockedStore}
+          on:change={(e) => setPhaseCreationLocked(e.currentTarget.checked)}
+        />
+        <span class="phaseCreationToggleTrack" aria-hidden="true"><span></span></span>
+      </label>
     </div>
   </div>
 
@@ -176,3 +202,27 @@
     </div>
   </div>
 </section>
+
+<style>
+  .phaseCreationToggle {
+    margin-left: auto;
+  }
+  /* A trilha desligada da main é feita para fundo escuro; aqui o fundo é claro. */
+  .phaseCreationToggle :global(input:not(:checked) + .phaseCreationToggleTrack) {
+    background: var(--border-strong);
+    border-color: var(--border-dark);
+  }
+  .phaseCreationToggle :global(input:checked + .phaseCreationToggleTrack) {
+    background: var(--green);
+    border-color: var(--green-dark);
+  }
+  .phaseCreationBlockedHint {
+    color: var(--orange-dark);
+    font-size: 12px;
+    font-weight: 650;
+  }
+  #btnShowAddPhase:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+</style>

@@ -93,6 +93,7 @@
   }
 
   async function handleCloseWithAutoSave() {
+    if (isSaving) return;
     const cleanTitle = title.trim();
     const cleanDesc = description.trim();
 
@@ -134,6 +135,9 @@
 
   async function handleKeydown(event) {
     if (!isOpen) return;
+    // Enquanto a fase é salva (inclusive com o modal de herança aberto), o
+    // teclado não dispara outro salvamento nem fecha o painel (6c3affd).
+    if (isSaving) return;
     if (event.key === 'Escape' && !phaseCreationRequired) {
       await handleCloseWithAutoSave();
     } else if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
@@ -143,6 +147,8 @@
   }
 
   async function handleSave() {
+    // Evita salvamentos duplicados durante operações assíncronas (6c3affd).
+    if (isSaving) return;
     titleError = '';
     descError = '';
     categoriesError = '';
@@ -200,7 +206,9 @@
 
     isSaving = true;
     try {
-      await savePhaseAction(phasePayload, isEditing ? editingPhase.label : null);
+      const outcome = await savePhaseAction(phasePayload, isEditing ? editingPhase.label : null);
+      // Cancelar o modal de herança mantém o painel aberto com os dados digitados.
+      if (outcome?.cancelled) return;
       closePhasePanel();
     } catch (err) {
       console.warn('Falha ao salvar fase:', err);
