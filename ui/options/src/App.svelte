@@ -93,49 +93,64 @@
     }
   }
 
-  function downloadBackup() {
-    storage.get(null).then((data) => {
-      const jsonString = JSON.stringify(data, null, 2);
+  // Exporta só o projeto ativo (artigos e fases) no formato icipo-project-backup.
+  async function downloadBackup() {
+    try {
+      const response = await storage.exportActiveProject();
+      if (!response?.data || response.data.format !== 'icipo-project-backup') {
+        throw new Error(response?.message || 'Não foi possível exportar o projeto ativo.');
+      }
+
+      const jsonString = JSON.stringify(response.data, null, 2);
       const blob = new Blob([jsonString], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
 
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'storage_backup.json';
+      const projectId = String(response.data.projectId || 'projeto-ativo')
+        .replace(/[^a-z0-9._-]+/gi, '_');
+      a.download = `icipo_${projectId}_backup.json`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-    }).catch((err) => {
-      alert('Erro ao exportar backup: ' + err);
-    });
+    } catch (error) {
+      alert(`Não foi possível exportar o projeto ativo. ${error?.message || 'Tente novamente.'}`);
+    }
   }
 
-  function handleFileUpload(event) {
+  // Restaura um backup de projeto; arquivos no formato antigo (storage inteiro)
+  // continuam aceitos e vão direto para storage.set.
+  async function handleFileUpload(event) {
     const file = event.target.files?.[0];
     uploadFileName = file?.name || 'Nenhum arquivo escolhido';
     if (!file) return;
 
-    if (!confirm('Tem certeza de que deseja fazer upload deste arquivo? Isso pode sobrescrever os dados existentes.')) {
+    if (!confirm('Tem certeza de que deseja restaurar este projeto? Os dados do mesmo projeto serão substituídos; se ele não existir, será criado.')) {
       event.target.value = '';
       uploadFileName = 'Nenhum arquivo escolhido';
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = function (e) {
-      try {
-        const jsonData = JSON.parse(e.target.result);
-        storage.set(jsonData).then(() => {
-          alert('Dados carregados no storage com sucesso!');
-        }).catch((err) => {
-          alert('Erro ao salvar dados: ' + err);
-        });
-      } catch (err) {
-        alert('Erro ao processar o JSON: ' + err);
+    try {
+      const jsonData = JSON.parse(await file.text());
+      if (jsonData?.format === 'icipo-project-backup') {
+        const response = await storage.importProjectBackup(jsonData);
+        if (response?.status !== 'ok') {
+          throw new Error(response?.message || 'Não foi possível restaurar o projeto.');
+        }
+        alert(`Projeto restaurado com sucesso. ${response.data?.papers || 0} artigo(s) e ${response.data?.phases || 0} fase(s) processados.`);
+        window.location.href = chrome.runtime.getURL('ui/dashboard/dashboard.html');
+        return;
       }
-    };
-    reader.readAsText(file);
+
+      await storage.set(jsonData);
+      alert('Dados legados carregados no storage com sucesso!');
+    } catch (error) {
+      alert(`Erro ao restaurar o backup: ${error?.message || error}`);
+    } finally {
+      event.target.value = '';
+    }
   }
 
   function refreshServerState() {
@@ -427,7 +442,7 @@
             <div class="cardContent">
               <span class="cardEyebrow">Exportação</span>
               <h3>Baixar backup</h3>
-              <p>Gere um arquivo JSON com os dados atualmente salvos na extensão.</p>
+              <p>Gere um arquivo JSON completo somente do projeto ativo, com artigos e fases.</p>
             </div>
             <button class="btn primary" type="button" on:click={downloadBackup}>
               <svg class="academicSvg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -450,7 +465,7 @@
             <div class="cardContent">
               <span class="cardEyebrow">Restauração</span>
               <h3>Importar backup</h3>
-              <p>Selecione um arquivo JSON. A importação pode substituir dados existentes.</p>
+              <p>Selecione um backup de projeto para atualizar ou criar o projeto exportado.</p>
             </div>
             <label class="filePicker" for="uploadStorage">
               <span class="filePickerIcon" aria-hidden="true">
