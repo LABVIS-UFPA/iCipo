@@ -8,6 +8,8 @@
   import OverviewView from "./views/OverviewView.svelte";
   import PhasesView from "./views/PhasesView.svelte";
   import CategoriesView from "./views/CategoriesView.svelte";
+  import PapersView from "./views/PapersView.svelte";
+  import PaperEditModal from "./components/PaperEditModal.svelte";
   import PaperHistoryModal from "./components/PaperHistoryModal.svelte";
   import PaperBulkCategoryModal from "./components/PaperBulkCategoryModal.svelte";
   import CategoryMigrationModal from "./components/CategoryMigrationModal.svelte";
@@ -108,6 +110,10 @@
       <div class="viewContainer" class:hidden={$activeViewStore !== 'phases'}>
         <PhasesView />
       </div>
+
+      <div class="viewContainer" class:hidden={$activeViewStore !== 'papers'}>
+        <PapersView />
+      </div>
     </main>
   </div>
 
@@ -126,6 +132,7 @@
   <!-- Modais Globais (renderizados fora do appContentShiftWrapper para sobrepor gavetas laterais) -->
   <PaperHistoryModal />
   <PaperBulkCategoryModal />
+  <PaperEditModal />
   <CategoryMigrationModal />
   <CategoryTransferModal />
 

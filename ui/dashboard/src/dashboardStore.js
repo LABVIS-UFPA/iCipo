@@ -72,7 +72,7 @@ export const papersStore = writable([]);
 export const highlightedLinksStore = writable({});
 export const accessStateStore = writable('loading'); // 'loading' | 'ready' | 'project-required' | 'offline'
 
-export const DASHBOARD_VIEWS = ['overview', 'phases', 'categories'];
+export const DASHBOARD_VIEWS = ['overview', 'phases', 'categories', 'papers'];
 
 export function getSavedDashboardView() {
   if (typeof window !== 'undefined' && window.location.hash) {
@@ -104,7 +104,7 @@ export function persistDashboardView(view) {
   } catch {}
 }
 
-export const activeViewStore = writable(getSavedDashboardView()); // 'overview' | 'phases' | 'categories'
+export const activeViewStore = writable(getSavedDashboardView()); // 'overview' | 'phases' | 'categories' | 'papers'
 export const tutorialStageStore = writable(null); // 'overview' | 'categories' | 'phases' | 'scholar' | 'complete'
 export const phaseCreationRequiredStore = writable(false);
 export const dashboardIntroRequiredStore = writable(false);
@@ -305,13 +305,11 @@ export const filteredPapersStore = derived(
       phases
     };
 
+    // Ordem estável por data de criação (como na main): editar ano ou tags não
+    // faz a linha pular de posição na tabela.
     return $papers
       .filter(paper => paperMatchesFilters(paper, filters, categories, $highlighted))
-      .sort((a, b) => {
-        const dateA = a.updatedAt || a.createdAt || '';
-        const dateB = b.updatedAt || b.createdAt || '';
-        return String(dateB).localeCompare(String(dateA));
-      });
+      .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
   }
 );
 
@@ -630,26 +628,23 @@ export function setOverviewMetricScope(scope) {
   overviewMetricScopeStore.set(scope);
 }
 
-export function openPapersWithFilter({ metric = 'all', category = 'all', phase = 'active' } = {}) {
-  const project = get(projectStore);
-  const phases = Array.isArray(project?.phases) ? project.phases : [];
+// Abre a aba Artigos com os filtros vindos da Visão Geral (métrica, categoria e
+// escopo de fase). Como na main, o toggle "Artigos da fase atual" fica desmarcado
+// e o seletor de fase recebe o escopo da Visão Geral ('all' ou o rótulo da fase).
+export function openPapersWithFilter({ metric = 'all', category = 'all', phase = 'all' } = {}) {
   const activePhase = get(activePhaseLabelStore);
 
-  let targetPhase = phase;
-  if (!targetPhase || targetPhase === 'active' || targetPhase === 'all') {
-    targetPhase = activePhase || (phases[0]?.label || null);
-  }
+  let targetPhase = phase || 'all';
+  if (targetPhase === 'active') targetPhase = activePhase || 'all';
 
-  paperMetricFilterStore.set(metric);
-  paperCategoryFilterStore.set(category);
-  paperPhaseFilterStore.set(targetPhase || 'all');
-  paperCurrentPhaseToggleStore.set(targetPhase === activePhase);
+  paperMetricFilterStore.set(metric || 'all');
+  paperCategoryFilterStore.set(category || 'all');
+  paperPhaseFilterStore.set(targetPhase);
+  paperCurrentPhaseToggleStore.set(false);
+  paperSearchQueryStore.set('');
+  selectedPaperIdsStore.set(new Set());
 
-  // Redireciona diretamente para a visão de fases e abre a gaveta de artigos da fase
-  setActiveView('phases');
-  if (targetPhase) {
-    expandedCompletedPhaseStore.set(targetPhase);
-  }
+  setActiveView('papers');
 }
 
 export function resetPaperFilters() {
@@ -663,6 +658,18 @@ export function resetPaperFilters() {
 export function setPaperFilterCurrentPhase(checked) {
   paperCurrentPhaseToggleStore.set(checked);
   paperPhaseFilterStore.set(checked ? 'active' : 'all');
+}
+
+// "Limpar filtro" da barra de filtro ativo: limpa só situação e categoria (como na main).
+export function clearPaperMetricCategoryFilters() {
+  paperMetricFilterStore.set('all');
+  paperCategoryFilterStore.set('all');
+}
+
+// Seletor de fase da aba Artigos (só vale com o toggle "Artigos da fase atual" desmarcado).
+export function setPaperPhaseFilter(phaseLabel) {
+  if (get(paperCurrentPhaseToggleStore)) return;
+  paperPhaseFilterStore.set(phaseLabel || 'all');
 }
 
 export function togglePaperSelection(paperId, checked) {
@@ -744,6 +751,114 @@ export async function updatePaperFieldAction(paperId, field, val) {
   }
 
   await loadDashboardState();
+}
+
+// Modal "Editar artigo" (metadados e DOI), portado do dashboard da main.
+export const paperEditModalPaperStore = writable(null);
+export const isPaperEditModalOpenStore = writable(false);
+
+export function openPaperEditModal(paper) {
+  if (!paper || (!paper.id && paper.id !== 0)) return;
+  if (String(paper.id).startsWith('marked:')) {
+    showNotice("Esta marcação não tem registro de artigo salvo e fica disponível apenas para consulta.", "warning");
+    return;
+  }
+  paperEditModalPaperStore.set(paper);
+  isPaperEditModalOpenStore.set(true);
+}
+
+export function closePaperEditModal() {
+  isPaperEditModalOpenStore.set(false);
+  paperEditModalPaperStore.set(null);
+}
+
+// Salva título, autores, ano, DOI, resumo e citações. Mantém o svat_papers da fase
+// ativa em sincronia, como updatePaperFieldAction.
+export async function savePaperEditAction(paperId, fields = {}) {
+  const papers = get(papersStore);
+  const target = papers.find(p => String(p.id) === String(paperId));
+  if (!target) {
+    showNotice("Artigo não encontrado para edição.", "error");
+    return false;
+  }
+
+  const authorsText = String(fields.authorsRaw ?? '').trim();
+  const yearNumber = Number(fields.year);
+  const citesNumber = Number(fields.citationsCount);
+  const patch = {
+    title: String(fields.title ?? '').trim(),
+    authors: authorsText.split(',').map(a => a.trim()).filter(Boolean),
+    authorsRaw: authorsText,
+    year: String(fields.year ?? '').trim() && Number.isFinite(yearNumber) ? yearNumber : null,
+    doi: String(fields.doi ?? '').trim(),
+    snippet: String(fields.snippet ?? ''),
+    citationsCount: String(fields.citationsCount ?? '').trim() && Number.isFinite(citesNumber) ? citesNumber : null,
+  };
+
+  const updatedAt = new Date().toISOString();
+  const history = Array.isArray(target.history) ? [...target.history] : [];
+  history.push({ ts: updatedAt, action: "edit_paper", details: { source: "manual_edit" } });
+  const nextPaper = { ...target, ...patch, updatedAt, history };
+
+  try {
+    const result = await storage.savePaper(nextPaper);
+    if (result?.status === "error") {
+      throw new Error(result.message || "Não foi possível salvar o artigo.");
+    }
+
+    try {
+      const scoped = await storage.get(["svat_papers"]);
+      const scopedPapers = Array.isArray(scoped?.svat_papers) ? scoped.svat_papers : [];
+      const scopedIndex = scopedPapers.findIndex(p => String(p.id) === String(paperId) || normalizeUrl(p?.url || '') === normalizeUrl(target?.url || ''));
+      if (scopedIndex >= 0) {
+        scopedPapers[scopedIndex] = { ...scopedPapers[scopedIndex], ...patch, updatedAt, history };
+        await storage.set({ svat_papers: scopedPapers });
+      }
+    } catch (e) {
+      console.warn("Não foi possível sincronizar svat_papers:", e);
+    }
+
+    closePaperEditModal();
+    await loadDashboardState(true);
+    showNotice("Artigo atualizado.", "success", 3200);
+    return true;
+  } catch (err) {
+    console.warn("Falha ao salvar edição de artigo", err);
+    showNotice(err?.message || "Erro ao salvar a edição.", "error");
+    return false;
+  }
+}
+
+// Busca metadados pelo DOI (OpenAlex, Semantic Scholar, CrossRef) via background.js.
+// Devolve { ok, enriched?, message }; quem chama decide o que preencher no formulário.
+export async function enrichPaperMetadataFromDoiAction({ doi, title, year } = {}) {
+  const cleanDoi = String(doi || '').trim();
+  if (!cleanDoi) {
+    return { ok: false, message: "Informe um DOI válido primeiro." };
+  }
+  if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
+    return { ok: false, message: "A busca por DOI só funciona dentro da extensão." };
+  }
+  try {
+    const yearNumber = parseInt(year, 10);
+    const response = await chrome.runtime.sendMessage({
+      type: "ENRICH_PAPER_METADATA_WITH_DOI",
+      doi: cleanDoi,
+      title: String(title || '').trim() || undefined,
+      year: Number.isFinite(yearNumber) ? yearNumber : undefined,
+    });
+    if (response?.ok && response.enriched) {
+      const source = response.enriched.source ? ` (${response.enriched.source})` : '';
+      return { ok: true, enriched: response.enriched, message: `Metadados atualizados${source}. Revise e salve.` };
+    }
+    if (response?.error === "Limite de requisições atingido. Tente novamente em alguns minutos.") {
+      return { ok: false, message: "Limite de requisições das APIs atingido. Tente de novo em alguns minutos." };
+    }
+    return { ok: false, message: "Não foi possível buscar dados para este DOI. Confira se o DOI está correto." };
+  } catch (err) {
+    console.error("Erro ao enriquecer metadados:", err);
+    return { ok: false, message: "Erro ao atualizar metadados: " + (err?.message || String(err)) };
+  }
 }
 
 export async function toggleSnowballParentAction(paperId, paperTitle) {

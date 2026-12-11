@@ -39,10 +39,10 @@ export const PAPER_BULK_ACTION_COPY = Object.freeze({
     plural: "incluídos",
   },
   excluded: {
-    button: "Remover",
-    result: "Removido",
-    singular: "removido",
-    plural: "removidos",
+    button: "Excluir",
+    result: "Excluído",
+    singular: "excluído",
+    plural: "excluídos",
   },
   pending: {
     button: "Pendente",
@@ -928,6 +928,41 @@ export function getPaperPhaseDisplay(paper, phases = []) {
   }).join(" • ");
 }
 
+// Fase de origem do artigo (coluna "Fase" da aba Artigos): a primeira fase do
+// projeto, na ordem do projeto, em que o artigo aparece.
+export function getPaperOriginPhaseTitle(paper, phases = [], activePhaseLabel = "") {
+  const phaseList = Array.isArray(phases) ? phases : [];
+  const phaseLabels = new Set(getPaperPhaseLabels(paper));
+  const originPhase = phaseList.find(phase => (
+    phaseLabels.has(phase?.label)
+    || phaseLabels.has(phase?.id)
+    || phaseLabels.has(phase?.title)
+  ));
+  return originPhase?.title || originPhase?.label || getPaperPhaseTitle(paper, phaseList, activePhaseLabel);
+}
+
+// Situação de revisão (Snowballing) do artigo numa fase: true/"completed", "paused" ou false.
+export function getPaperReviewedForPhase(paper, phaseLabel) {
+  const classification = getPaperClassificationForPhase(paper, phaseLabel);
+  if (classification && Object.prototype.hasOwnProperty.call(classification, "reviewed")) {
+    return classification.reviewed;
+  }
+  return paper?.reviewed ?? false;
+}
+
+// Critério de exclusão gravado na classificação (somente leitura).
+export function getCriterionForClassification(classification, category) {
+  if (!classification || classification.outcome !== "excluded") return null;
+  const snapshot = classification.criterionSnapshot;
+  if (snapshot?.title) return snapshot;
+  const criterionId = classification.criterionId;
+  if (!criterionId) return null;
+  const criterion = (Array.isArray(category?.criteria) ? category.criteria : [])
+    .map(item => typeof item === "string" ? { label: item, title: item, version: 1 } : item)
+    .find(item => item?.id === criterionId || item?.label === criterionId);
+  return criterion?.title ? { title: criterion.title, version: criterion.version || 1 } : null;
+}
+
 export function paperBelongsToPhase(paper, phaseLabel) {
   if (!phaseLabel || phaseLabel === "all") return true;
   return Boolean(getPaperClassificationForPhase(paper, phaseLabel));
@@ -971,7 +1006,7 @@ export function paperMatchesFilters(paper, filters = {}, projectCategories = [],
   }
 
   if (filters.category && filters.category !== "all") {
-    const categoryKey = getPaperCategoryKey(category);
+    const categoryKey = getPaperCategoryKey(category) || "uncategorized";
     if (categoryKey !== filters.category) return false;
   }
 
