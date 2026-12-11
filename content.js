@@ -638,8 +638,16 @@ function extractMetadataForLink(linkUrl) {
     return { title: linkUrl, authorsRaw: "", year: null };
   }
 
-  // Try Scholar result container
-  const container = a.closest('.gs_r') || a.closest('.gs_ri') || a.closest('div');
+  // Try Scholar result container. Sem div ancestral (ex.: link dentro de <li>,
+  // <p> ou direto no <body>), usa o bloco mais próximo ou o próprio pai, para
+  // extrair o que der em vez de falhar.
+  const parent = a.parentElement && a.parentElement !== document.body && a.parentElement !== document.documentElement
+    ? a.parentElement
+    : null;
+  const container = a.closest('.gs_r') || a.closest('.gs_ri') || a.closest('div')
+    || a.closest('li, article, section, tr, td, p, [class*="result"]')
+    || parent
+    || a;
   let title = "";
   let authorsRaw = "";
   let year = null;

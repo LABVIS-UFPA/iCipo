@@ -26,7 +26,8 @@
     getPaperClassificationForPhase,
     inferMetricTypeFromCategory,
     normalizeCategoryMetricType,
-    getOverviewMetricType
+    getOverviewMetricType,
+    getPaperCategoryForPhase
   } from '../dashboardHelpers.js';
 
   $: project = $projectStore || {};
@@ -77,24 +78,22 @@
     openPapersWithFilter({ metric: metricType, phase: phaseParam });
   }
 
+  // Clique numa categoria do gráfico: abre a aba Artigos filtrada por ela (ou por
+  // "Sem categoria"), no mesmo escopo de fase da Visão Geral.
   function handleCategoryClick(entry) {
     const phaseParam = scope === 'all' ? 'all' : scope;
-    const metricType = typeof entry === 'object' && entry ? (entry.metricType || entry.key) : entry;
-    openPapersWithFilter({ metric: metricType, category: 'all', phase: phaseParam });
+    openPapersWithFilter({ category: entry?.key || 'all', phase: phaseParam });
   }
 
+  // Mesma regra do gráfico: artigo sem classificação aparece como "Sem categoria".
   function getArticleCategoryInfo(paper) {
-    let category = getOverviewPaperCategory(paper, scope, project.categories, $highlightedLinksStore, activePhaseLabel);
-    if (!category) {
-      const metricType = getOverviewMetricType(paper, scope, activePhaseLabel, project.categories, $highlightedLinksStore) || 'pending';
-      category = (project.categories || []).find(c => normalizeCategoryMetricType(c.metricType, inferMetricTypeFromCategory(c)) === metricType)
-        || (project.categories || [])[0];
-    }
-    const color = category?.color
-      ? normalizeHexColor(category.color, '#2eae6c')
-      : '#2eae6c';
-    const label = category?.title || category?.label || 'Pendente';
-    return { color, label };
+    const phaseLabel = resolveOverviewPhaseLabel(scope, activePhaseLabel);
+    const category = getPaperCategoryForPhase(paper, phaseLabel, project.categories, $highlightedLinksStore, { strict: true });
+    if (!category) return { color: '#A5ADBA', label: 'Sem categoria' };
+    return {
+      color: normalizeHexColor(category.color, '#2eae6c'),
+      label: category.title || category.label || 'Categoria'
+    };
   }
 
   function getArticleDate(paper) {
@@ -262,7 +261,7 @@
               <path d="M22 12A10 10 0 0 0 12 2v10z"/>
             </svg>
           </span>
-          <span>Distribuição por categorias padrão</span>
+          <span>Distribuição por categoria</span>
         </div>
       </div>
       <div class="categoryDistributionBody">
@@ -270,7 +269,7 @@
           id="categoryDonut"
           class="categoryDonut"
           role="img"
-          aria-label="Distribuição dos artigos por categorias padrão"
+          aria-label="Distribuição dos artigos por categoria"
           style="background: {donutGradient}"
         >
           <div class="categoryDonutCenter">
@@ -284,6 +283,7 @@
             <button
               type="button"
               class="categoryLegendRow"
+              title="Ver artigos de “{entry.label}”"
               on:click={() => handleCategoryClick(entry)}
             >
               <span class="categoryLegendLabel">

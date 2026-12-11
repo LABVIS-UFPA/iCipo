@@ -9,8 +9,13 @@
   } from "../dashboardStore.js";
   import {
     getPapersForCategory,
-    PAPER_METRIC_LABELS
+    PAPER_METRIC_LABELS,
+    getExclusionCriteriaOptions,
+    normalizeCategoryMetricType,
+    inferMetricTypeFromCategory
   } from "../dashboardHelpers.js";
+
+  const NEW_CRITERION = "__new__";
 
   let sourceCategoryLabel = "";
   let targetCategoryLabel = "";
@@ -22,6 +27,10 @@
   let successNotice = "";
   let wasOpen = false;
   let lastSelectionKey = "";
+  let criterionId = "";
+  let newCriterionTitle = "";
+  let errorField = "";
+  let lastTargetLabel = "";
 
   $: isOpen = $isCategoryTransferModalOpenStore;
   $: initialSource = $categoryTransferInitialSourceStore;
@@ -50,6 +59,11 @@
     isTransferring = false;
     paperSearchText = "";
     phaseFilter = "";
+    // Zera o critério da transferência anterior; o padrão é recalculado
+    // a partir dos critérios que a categoria de destino já tem.
+    criterionId = "";
+    newCriterionTitle = "";
+    errorField = "";
 
     const cats = Array.isArray(project.categories) ? project.categories : [];
     if (initialSource && cats.some(c => c.label === initialSource)) {
@@ -65,6 +79,24 @@
     wasOpen = false;
     lastSelectionKey = "";
   }
+
+  // Destino de exclusão pede o critério, como o modal de exclusão da triagem.
+  $: targetCategory = categories.find(c => c.label === targetCategoryLabel) || null;
+  $: targetIsExclusion = Boolean(targetCategory)
+    && normalizeCategoryMetricType(targetCategory.metricType, inferMetricTypeFromCategory(targetCategory)) === "excluded";
+  $: criterionOptions = targetIsExclusion ? getExclusionCriteriaOptions(targetCategory) : [];
+  $: if (targetCategoryLabel !== lastTargetLabel) {
+    lastTargetLabel = targetCategoryLabel;
+    criterionId = "";
+    newCriterionTitle = "";
+    if (errorField) { errorField = ""; errorMessage = ""; }
+  }
+  // Sem critério escolhido: seleciona o primeiro ou abre a criação de um novo.
+  $: if (targetIsExclusion && (!criterionId
+      || (criterionId !== NEW_CRITERION && !criterionOptions.some(item => item.id === criterionId)))) {
+    criterionId = criterionOptions[0]?.id || NEW_CRITERION;
+  }
+  $: creatingCriterion = targetIsExclusion && criterionId === NEW_CRITERION;
 
   // Manipulador de troca de categoria de origem
   function handleSourceChange(event) {
@@ -167,7 +199,14 @@
       return;
     }
 
+    if (creatingCriterion && !newCriterionTitle.trim()) {
+      errorMessage = "Informe o nome do novo critério de exclusão.";
+      errorField = "newCriterion";
+      return;
+    }
+
     errorMessage = "";
+    errorField = "";
     isTransferring = true;
 
     try {
@@ -176,7 +215,11 @@
         targetCategoryLabel,
         {
           phaseLabel: phaseFilter || null,
-          paperIds: Array.from(selectedPaperIds)
+          paperIds: Array.from(selectedPaperIds),
+          ...(targetIsExclusion ? {
+            criterionId,
+            newCriterionTitle: creatingCriterion ? newCriterionTitle : ""
+          } : {})
         }
       );
       successNotice = `${movedCount} ${movedCount === 1 ? 'artigo transferido' : 'artigos transferidos'} com sucesso!`;
@@ -186,6 +229,7 @@
     } catch (err) {
       console.warn("Falha na transferência de categorias:", err);
       errorMessage = err?.message || "Ocorreu um erro ao transferir os artigos.";
+      errorField = err?.field || "";
       isTransferring = false;
     }
   }
@@ -305,6 +349,45 @@
               </select>
             </div>
           </div>
+
+          {#if targetIsExclusion}
+            <!-- Critério de exclusão (destino com desfecho "Excluído") -->
+            <div class="transferFormField transferFormField--full transferCriterionField">
+              <label for="selectTransferCriterion" class="transferFormLabel">
+                Critério de exclusão:
+              </label>
+              <div class="selectWrapper">
+                <select
+                  id="selectTransferCriterion"
+                  class="transferSelect"
+                  class:fieldInvalid={errorField === 'criterion'}
+                  bind:value={criterionId}
+                  disabled={isTransferring}
+                  on:change={() => { errorField = ''; errorMessage = ''; }}
+                >
+                  {#each criterionOptions as option (option.id)}
+                    <option value={option.id}>{option.title}</option>
+                  {/each}
+                  <option value={NEW_CRITERION}>+ Criar novo critério</option>
+                </select>
+              </div>
+              {#if creatingCriterion}
+                <label for="transferNewCriterion" class="transferFormLabel">Nome do novo critério:</label>
+                <input
+                  id="transferNewCriterion"
+                  class="transferSearchInput"
+                  class:fieldInvalid={errorField === 'newCriterion'}
+                  placeholder="Ex.: Não apresenta testes de utilizador"
+                  bind:value={newCriterionTitle}
+                  disabled={isTransferring}
+                  on:input={() => { if (errorField === 'newCriterion') { errorField = ''; errorMessage = ''; } }}
+                />
+              {/if}
+              <small class="transferCriterionHint">
+                O critério fica gravado na decisão de cada artigo movido{creatingCriterion ? ` e é salvo na categoria “${targetCategory?.title || targetCategoryLabel}”` : ''}.
+              </small>
+            </div>
+          {/if}
 
           <!-- Filtro de Fase -->
           <div class="transferFormField transferFormField--full">
@@ -453,3 +536,20 @@
     </div>
   </div>
 {/if}
+
+<style>
+  .transferCriterionField {
+    padding: 10px 12px;
+    border: 1px solid var(--red-border, #fecaca);
+    border-radius: 8px;
+    background: var(--red-light, #fef2f2);
+  }
+  .transferCriterionHint {
+    color: #64748b;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  .fieldInvalid {
+    border-color: var(--red, #dc2626) !important;
+  }
+</style>

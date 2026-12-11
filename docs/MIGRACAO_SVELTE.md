@@ -86,7 +86,7 @@ A main continuou evoluindo o dashboard e as configurações em JS puro enquanto 
 | Bloqueio de novas fases e recarga após salvar/excluir fase (faa85cc, 5dfeb6f, 6c3affd) | `views/PhasesView.svelte`, `savePhaseAction`/`deletePhaseAction` no store |
 | Destaque por DOI e título nas bases acadêmicas (6630c90, dcb34b4, 7343eda) | `content.js` e `background.js` (fora do Svelte) |
 
-A aba Visão Geral, que tinha saído desta branch, voltou (`views/OverviewView.svelte`). Clicar numa métrica ou categoria dela abre a aba Artigos já filtrada.
+A aba Visão Geral, que tinha saído desta branch, voltou (`views/OverviewView.svelte`). O gráfico de distribuição mostra cada categoria do projeto, como na main, mais uma fatia "Sem categoria" para artigos que não foram classificados em nenhuma fase. Clicar numa métrica ou categoria abre a aba Artigos já filtrada.
 
 ### Regras combinadas no merge
 
@@ -96,3 +96,5 @@ A aba Visão Geral, que tinha saído desta branch, voltou (`views/OverviewView.s
 - Reclassificar um artigo como incluído ou pendente apaga o critério de exclusão que ele tinha naquela fase.
 - O modal de herança usa como origem a última fase do plano, que é de onde o servidor herda.
 - A escolha do interruptor "Bloquear novas fases" fica salva no `localStorage`.
+- Exclusão sempre pede critério, inclusive ao trocar a categoria pelo modal de edição e ao mover artigos entre categorias.
+- Artigo sem classificação em nenhuma fase aparece como "Sem categoria" em todas as telas (gráfico, artigos recentes e aba Artigos).

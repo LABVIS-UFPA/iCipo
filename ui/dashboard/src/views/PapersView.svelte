@@ -38,6 +38,7 @@
     hexToRgba,
     getPaperCategoryKey,
     getPaperCategoryForPhase,
+    getPaperClassification,
     getPaperCategoryColor,
     getPaperMetricTypeForPhase,
     getPaperMetricLabel,
@@ -408,10 +409,13 @@
       <tbody>
         {#each rows as p, index (p.id ?? p.url ?? index)}
           {@const paperId = String(p.id)}
-          {@const category = getPaperCategoryForPhase(p, effectivePhase, categories, $highlightedLinksStore)}
+          {@const category = getPaperCategoryForPhase(p, effectivePhase, categories, $highlightedLinksStore, { strict: true })}
           {@const metricType = getPaperMetricTypeForPhase(p, effectivePhase, categories, $highlightedLinksStore)}
-          {@const categoryColor = getPaperCategoryColor(p, categories, $highlightedLinksStore)}
-          {@const criterion = getCriterionForClassification(getPaperClassificationForPhase(p, effectivePhase), category)}
+          {@const categoryColor = category ? getPaperCategoryColor(p, categories, $highlightedLinksStore) : ""}
+          {@const criterion = getCriterionForClassification(
+            effectivePhase === "all" ? getPaperClassification(p) : getPaperClassificationForPhase(p, effectivePhase),
+            category
+          )}
           {@const phaseDisplay = getPaperOriginPhaseTitle(p, phases, activePhaseLabel)}
           {@const belongsToBulkPhase = !bulkPhaseLabel || paperBelongsToPhase(p, bulkPhaseLabel)}
           {@const reviewed = getPaperReviewedForPhase(p, activePhaseLabel)}

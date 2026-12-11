@@ -207,7 +207,10 @@ export function getDynamicPhaseStats(phaseLabel, papers = []) {
   return stats;
 }
 
-export function getPaperCategory(paper, projectCategories = [], highlightedLinks = {}, activePhaseLabel = null) {
+// Com requireClassification, o fallback por status só vale para artigos que têm
+// classificação em alguma fase: sem nenhuma referência de categoria e sem
+// classificação, o artigo fica "Sem categoria" (null). Sem a opção, nunca fica.
+export function getPaperCategory(paper, projectCategories = [], highlightedLinks = {}, activePhaseLabel = null, { requireClassification = false } = {}) {
   const categories = Array.isArray(projectCategories) ? projectCategories : [];
   const classification = getPaperClassification(paper, activePhaseLabel);
   const explicitCategoryCandidates = [
@@ -249,6 +252,8 @@ export function getPaperCategory(paper, projectCategories = [], highlightedLinks
     const matchedByColor = categories.find(cat => normalizeHexColor(cat?.color) === resolvedColor);
     if (matchedByColor) return matchedByColor;
   }
+
+  if (requireClassification && !classification) return null;
 
   // Fallback seguro: vincula à categoria padrão correspondente ao status (nunca fica sem categoria)
   if (categories.length > 0) {
@@ -314,8 +319,13 @@ export function getOverviewPaperCategory(paper, scope = "all", projectCategories
   return getPaperCategoryForPhase(paper, phaseLabel, projectCategories, highlightedLinks);
 }
 
-export function getPaperCategoryForPhase(paper, phaseLabel, projectCategories = [], highlightedLinks = {}) {
-  if (!phaseLabel || phaseLabel === "all") return getPaperCategory(paper, projectCategories, highlightedLinks);
+// strict: em "Todas as fases", artigo sem classificação em nenhuma fase fica sem
+// categoria (usado pela aba Artigos e pelo gráfico da Visão Geral, para que a
+// coluna, o filtro "Sem categoria" e o gráfico batam com o modo por fase).
+export function getPaperCategoryForPhase(paper, phaseLabel, projectCategories = [], highlightedLinks = {}, { strict = false } = {}) {
+  if (!phaseLabel || phaseLabel === "all") {
+    return getPaperCategory(paper, projectCategories, highlightedLinks, null, { requireClassification: strict });
+  }
 
   const classification = getPaperClassificationForPhase(paper, phaseLabel);
   if (!classification || isInheritedPhaseClassification(classification)) return null;
@@ -420,58 +430,33 @@ export function formatMetricPercentage(value, total) {
   return `${percentage.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}% do total`;
 }
 
+// Distribuição da Visão Geral por categoria do projeto, como na main
+// (buildCategoryDistribution do dashboard.js). Cada artigo do escopo conta uma
+// vez: na categoria da fase escolhida ou, no projeto geral, na sua categoria
+// (sem fallback para quem não tem classificação). O resto vai para "Sem categoria".
 export function buildCategoryDistribution(papers = [], projectCategories = [], highlightedLinks = {}, scope = "all", activePhaseLabel = "") {
   const categories = Array.isArray(projectCategories) ? projectCategories : [];
+  const entries = categories.map(category => ({
+    key: getPaperCategoryKey(category),
+    label: category.title || category.label || "Categoria",
+    color: normalizeHexColor(category.color, "#4CAF50"),
+    metricType: normalizeCategoryMetricType(category.metricType, inferMetricTypeFromCategory(category)),
+    count: 0,
+  })).filter(entry => entry.key);
+  const byKey = new Map(entries.map(entry => [entry.key, entry]));
+  let uncategorized = 0;
 
-  // As métricas da visão geral exibem exclusivamente as 3 categorias padrão (Incluir, Excluir e Pendente).
-  // Categorias personalizadas somam automaticamente no desfecho da categoria padrão à qual foram atreladas.
-  const defaultDefinitions = [
-    {
-      metricType: "included",
-      defaultKey: "incluir",
-      defaultTitle: "Incluir",
-      fallbackColor: "#22C55E",
-    },
-    {
-      metricType: "excluded",
-      defaultKey: "excluir",
-      defaultTitle: "Excluir",
-      fallbackColor: "#EF4444",
-    },
-    {
-      metricType: "pending",
-      defaultKey: "pendente",
-      defaultTitle: "Pendente",
-      fallbackColor: "#F59E0B",
-    },
-  ];
-
-  const entries = defaultDefinitions.map(def => {
-    const matched = categories.find(c => 
-      isDefaultCategory(c.label) && normalizeCategoryMetricType(c.metricType, inferMetricTypeFromCategory(c)) === def.metricType
-    ) || categories.find(c => 
-      String(c?.label || "").toLowerCase() === def.defaultKey
-    );
-
-    return {
-      key: matched?.label || def.defaultKey,
-      label: matched?.title || def.defaultTitle,
-      color: normalizeHexColor(matched?.color, def.fallbackColor),
-      metricType: def.metricType,
-      count: 0,
-    };
-  });
-
+  const phaseLabel = resolveOverviewPhaseLabel(scope, activePhaseLabel);
   for (const paper of papers) {
     if (paper?.visited === false) continue;
-    const metricType = getOverviewMetricType(paper, scope, activePhaseLabel, projectCategories, highlightedLinks);
-    if (!metricType) continue;
+    const category = getPaperCategoryForPhase(paper, phaseLabel, categories, highlightedLinks, { strict: true });
+    const key = getPaperCategoryKey(category);
+    if (key && byKey.has(key)) byKey.get(key).count += 1;
+    else uncategorized += 1;
+  }
 
-    const norm = normalizeCategoryMetricType(metricType, "pending");
-    const target = entries.find(e => e.metricType === norm) || entries.find(e => e.metricType === "pending");
-    if (target) {
-      target.count += 1;
-    }
+  if (uncategorized > 0 || entries.length === 0) {
+    entries.push({ key: "uncategorized", label: "Sem categoria", color: "#A5ADBA", metricType: null, count: uncategorized });
   }
 
   return entries;
@@ -1155,7 +1140,7 @@ export function paperMatchesFilters(paper, filters = {}, projectCategories = [],
     }
   }
 
-  const category = getPaperCategoryForPhase(paper, filters.phase, projectCategories, highlightedLinks);
+  const category = getPaperCategoryForPhase(paper, filters.phase, projectCategories, highlightedLinks, { strict: true });
 
   if (filters.metric && filters.metric !== "all") {
     if (getPaperMetricTypeForPhase(paper, filters.phase, projectCategories, highlightedLinks) !== filters.metric) return false;
@@ -1335,7 +1320,7 @@ export function findPaperIndexForBulk(collection, paper) {
   ));
 }
 
-export function createBulkClassifiedPaper(previousPaper, category, phaseLabel, classifiedAt, projectCategories = [], phaseTags = [], criterion = null) {
+export function createBulkClassifiedPaper(previousPaper, category, phaseLabel, classifiedAt, projectCategories = [], phaseTags = [], criterion = null, source = "articles_toolbar") {
   const metricType = normalizeCategoryMetricType(
     category?.metricType,
     inferMetricTypeFromCategory(category)
@@ -1394,7 +1379,7 @@ export function createBulkClassifiedPaper(previousPaper, category, phaseLabel, c
       } : {}),
       previousCategory: previousPaper?.categoryLabel || null,
       previousStatus: normalizeMetricType(previousPaper?.status, "pending"),
-      source: "articles_toolbar",
+      source: source || "articles_toolbar",
     },
   });
 

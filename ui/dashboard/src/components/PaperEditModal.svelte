@@ -4,8 +4,21 @@
     paperEditModalPaperStore,
     closePaperEditModal,
     savePaperEditAction,
-    enrichPaperMetadataFromDoiAction
+    enrichPaperMetadataFromDoiAction,
+    changePaperCategoryFromEditAction,
+    getTriagePhase,
+    projectStore,
+    highlightedLinksStore
   } from "../dashboardStore.js";
+  import {
+    getPaperCategoryForPhase,
+    getPaperClassificationForPhase,
+    isPaperLockedInActivePhase,
+    paperBelongsToPhase,
+    PAPER_METRIC_LABELS,
+    normalizeCategoryMetricType,
+    inferMetricTypeFromCategory
+  } from "../dashboardHelpers.js";
 
   const ENRICHMENT_SOURCE_LABELS = {
     openalex: "OpenAlex",
@@ -28,12 +41,50 @@
   let enrichMessage = "";
   let enrichTone = "";
   let saving = false;
+  let categoryLabel = "";
+  let initialCategoryLabel = "";
 
   // Preenche o formulário uma vez por artigo aberto (recarregamentos do store não apagam a edição).
   $: if (isOpen && paper && loadedPaperId !== String(paper.id)) {
     fillForm(paper);
   }
   $: if (!isOpen) loadedPaperId = null;
+
+  // --- Categoria na fase de triagem (seletor #editPaperCategory da main) ---
+  $: triagePhase = getTriagePhase($projectStore);
+  $: projectCategories = Array.isArray($projectStore?.categories) ? $projectStore.categories : [];
+  $: phaseCategoryOptions = (() => {
+    const allowed = new Set(Array.isArray(triagePhase?.categories) ? triagePhase.categories : []);
+    return projectCategories.filter(c => allowed.has(c.label));
+  })();
+  $: categoryLocked = Boolean(paper && triagePhase && isPaperLockedInActivePhase(paper, triagePhase.label));
+  $: paperInTriagePhase = Boolean(paper && triagePhase && paperBelongsToPhase(paper, triagePhase.label));
+  $: hasPhaseClassification = Boolean(paper && triagePhase && getPaperClassificationForPhase(paper, triagePhase.label));
+  $: categoryDisabled = !triagePhase || categoryLocked || !paperInTriagePhase;
+  $: categoryHint = !triagePhase
+    ? "Não há fase aberta: a categoria não pode ser trocada agora."
+    : categoryLocked
+      ? "Artigo herdado de fase anterior: a categoria nesta fase é validada e não pode ser trocada."
+      : !paperInTriagePhase
+        ? "Artigo de outra fase: disponível apenas para consulta na fase atual."
+        : selectedCategoryIsExclusion && categoryLabel !== initialCategoryLabel
+          ? "Ao salvar, você escolhe o critério de exclusão."
+          : categoryLabel === "" && initialCategoryLabel !== ""
+            ? "Ao salvar, o artigo é retirado desta fase (com confirmação)."
+            : "A troca vale só para esta fase e entra no histórico do artigo.";
+  $: selectedCategory = projectCategories.find(c => c.label === categoryLabel) || null;
+  $: selectedCategoryIsExclusion = Boolean(selectedCategory)
+    && normalizeCategoryMetricType(selectedCategory.metricType, inferMetricTypeFromCategory(selectedCategory)) === "excluded";
+  // A categoria atual pode ter sido desvinculada da fase depois da triagem: ela
+  // continua aparecendo para o seletor mostrar o valor certo.
+  $: currentCategoryMissing = Boolean(initialCategoryLabel)
+    && !phaseCategoryOptions.some(c => c.label === initialCategoryLabel);
+  $: currentCategoryObj = projectCategories.find(c => c.label === initialCategoryLabel) || null;
+
+  function categoryOptionText(category) {
+    const metricType = normalizeCategoryMetricType(category.metricType, inferMetricTypeFromCategory(category));
+    return `${category.title || category.label} (${PAPER_METRIC_LABELS[metricType] || "Pendentes"})`;
+  }
 
   $: enrichmentSourceLabel = paper?.enrichmentSource
     ? (ENRICHMENT_SOURCE_LABELS[paper.enrichmentSource] || paper.enrichmentSource)
@@ -49,6 +100,12 @@
     citationsCount = p.citationsCount ?? "";
     doi = p.doi || "";
     snippet = p.snippet || "";
+    const phase = getTriagePhase();
+    const current = phase
+      ? getPaperCategoryForPhase(p, phase.label, Array.isArray($projectStore?.categories) ? $projectStore.categories : [], $highlightedLinksStore)
+      : null;
+    initialCategoryLabel = current?.label || "";
+    categoryLabel = initialCategoryLabel;
     rawJson = JSON.stringify(typeof p.toJSON === "function" ? p.toJSON() : { ...p }, null, 2);
     enrichMessage = "";
     enrichTone = "";
@@ -76,8 +133,16 @@
   async function handleSave() {
     if (!paper || saving) return;
     saving = true;
+    const paperRef = paper;
+    const nextCategory = categoryLabel;
+    const categoryChanged = !categoryDisabled && nextCategory !== initialCategoryLabel;
     const ok = await savePaperEditAction(paper.id, { title, authorsRaw, year, doi, snippet, citationsCount });
-    if (!ok) saving = false;
+    if (!ok) {
+      saving = false;
+      return;
+    }
+    // Metadados salvos; a troca de categoria segue pelo fluxo da triagem.
+    if (categoryChanged) await changePaperCategoryFromEditAction(paperRef, nextCategory);
   }
 
   function handleKeydown(event) {
@@ -154,6 +219,27 @@
         {#if enrichmentSourceLabel}
           <p class="paperEditSource"><strong>Fonte de enriquecimento:</strong> {enrichmentSourceLabel}</p>
         {/if}
+
+        <label for="editPaperCategory">
+          Categoria{triagePhase ? ` na fase “${triagePhase.title || triagePhase.label}”` : ""}
+        </label>
+        <select
+          id="editPaperCategory"
+          class="input select"
+          bind:value={categoryLabel}
+          disabled={categoryDisabled}
+        >
+          <option value="">
+            {hasPhaseClassification ? "Sem categoria (retirar da fase)" : "Sem categoria"}
+          </option>
+          {#if currentCategoryMissing && currentCategoryObj}
+            <option value={currentCategoryObj.label} disabled>{categoryOptionText(currentCategoryObj)} · fora da fase</option>
+          {/if}
+          {#each phaseCategoryOptions as category (category.label)}
+            <option value={category.label}>{categoryOptionText(category)}</option>
+          {/each}
+        </select>
+        <small class="paperEditHint" class:paperEditHint--warn={categoryDisabled}>{categoryHint}</small>
 
         <details class="paperEditRaw">
           <summary>Ver todos os dados internos (avançado)</summary>
@@ -249,6 +335,16 @@
     background: var(--surface-muted);
     color: var(--text-muted);
     font-size: 12px;
+  }
+
+  .paperEditHint {
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .paperEditHint--warn {
+    color: var(--status-excluded-text);
   }
 
   .paperEditRaw {

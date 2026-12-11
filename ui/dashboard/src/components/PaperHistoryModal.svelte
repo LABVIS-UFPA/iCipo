@@ -89,12 +89,62 @@
     return "#64748b";
   }
 
+  // Chaves que cada tipo de evento já mostra no cartão; o resto dos `details`
+  // aparece em chips abaixo dele (a main mostrava o JSON inteiro dos detalhes).
+  const CRITERION_KEYS = ["criterionId", "criterionTitle", "criterion", "criterionSnapshot"];
+  const SHOWN_DETAIL_KEYS = {
+    bulk_reclassify: ["category", "metricType", "status", "previousCategory", "previousStatus", "prevStatus", "phaseLabel", "source", ...CRITERION_KEYS],
+    bulk_classify: ["category", "metricType", "status", "previousCategory", "previousStatus", "prevStatus", "phaseLabel", "source", ...CRITERION_KEYS],
+    mark: ["category", "metricType", "status", "phaseLabel", ...CRITERION_KEYS],
+    reclassify: ["category", "metricType", "status", "previousCategory", "previousStatus", "prevStatus", "phaseLabel", ...CRITERION_KEYS],
+    migrate_category: ["fromCategory", "toCategory"],
+    carry_forward: ["fromPhaseLabel", "fromPhase", "toPhaseLabel", "toPhase", "category"],
+    inherit: ["fromPhaseLabel", "fromPhase", "toPhaseLabel", "toPhase", "category"],
+    update_field: ["field", "from", "to", "oldValue", "newValue", "value", "phaseLabel"],
+    unmark: ["phaseLabel"]
+  };
+
+  function getExtraDetails(action, details) {
+    const shown = SHOWN_DETAIL_KEYS[action];
+    if (!shown) return [];
+    return Object.entries(details || {}).filter(([key, value]) => (
+      !shown.includes(key) && value !== null && value !== undefined && value !== ""
+    ));
+  }
+
+  // Critério de exclusão gravado no evento (título salvo ou procurado pelo id
+  // nos critérios da categoria).
+  function getEventCriterionTitle(details) {
+    if (!details) return "";
+    if (details.criterionTitle) return String(details.criterionTitle);
+    if (details.criterionSnapshot?.title) return String(details.criterionSnapshot.title);
+    if (typeof details.criterion === "string") return details.criterion;
+    if (details.criterion?.title) return String(details.criterion.title);
+    if (!details.criterionId) return "";
+    const category = getCategoryObj(details.category);
+    const criteria = Array.isArray(category?.criteria) ? category.criteria : [];
+    const match = criteria.find((item) => item && typeof item === "object" && (item.id === details.criterionId || item.label === details.criterionId));
+    return match?.title || match?.label || String(details.criterionId);
+  }
+
+  function formatFieldValue(field, value) {
+    if (value === null || value === undefined || value === "") return "—";
+    if (field === "reviewed") {
+      if (value === "completed") return "Revisado";
+      if (value === "paused") return "Pausado";
+    }
+    if (Array.isArray(value)) return value.join(", ") || "—";
+    if (typeof value === "object") return JSON.stringify(value);
+    return String(value);
+  }
+
   function getSourceDescription(source) {
     if (source === "articles_toolbar") return "pela barra de ferramentas de artigos";
     if (source === "bulk_modal") return "pelo assistente de triagem em lote";
     if (source === "category_transfer_tool") return "pelo recurso de transferência entre categorias";
     if (source === "context_menu") return "pelo menu de contexto";
     if (source === "scholar") return "durante a navegação no Google Scholar";
+    if (source === "paper_edit_modal") return "pela edição do artigo";
     if (!source) return "na interface da pesquisa";
     return `via ${source}`;
   }
@@ -177,6 +227,13 @@
           badgeClass: "node-edit",
           icon: "✏️"
         };
+      case "edit_paper":
+        return {
+          title: "Edição do Artigo",
+          badge: "Editado",
+          badgeClass: "node-edit",
+          icon: "✏️"
+        };
       case "unmark":
         return {
           title: "Marcação Removida",
@@ -214,7 +271,12 @@
       toPhaseLabel: "Fase de Destino",
       categoryChanged: "Mudança de Categoria",
       colorChanged: "Mudança de Cor",
-      origin: "Origem"
+      origin: "Origem",
+      criterionTitle: "Critério de Exclusão",
+      criterionId: "Critério de Exclusão",
+      reviewed: "Revisão (Snowballing)",
+      from: "Valor Anterior",
+      to: "Novo Valor"
     };
     return map[key] || key;
   }
@@ -236,7 +298,11 @@
       if (s === "category_transfer_tool") return "Transferência entre Categorias";
       if (s === "context_menu") return "Menu de Contexto";
       if (s === "scholar") return "Google Scholar";
+      if (s === "manual_edit") return "Edição Manual";
+      if (s === "paper_edit_modal") return "Edição do Artigo";
+      if (s === "category_deletion_migration") return "Exclusão de Categoria";
     }
+    if (key === "reviewed") return formatFieldValue("reviewed", val);
     if (key === "phaseLabel" || key === "fromPhaseLabel" || key === "toPhaseLabel") {
       return getPhaseTitle(s);
     }
@@ -496,6 +562,11 @@
                         </div>
                       </div>
                     </div>
+                    {#if getEventCriterionTitle(details)}
+                      <p class="timelineCriterion">
+                        Critério de exclusão: <strong>{getEventCriterionTitle(details)}</strong>
+                      </p>
+                    {/if}
 
                   <!-- CASO 2: MARCAÇÃO INICIAL (mark) -->
                   {:else if h.action === 'mark'}
@@ -517,6 +588,11 @@
                         {markMetric === 'included' ? '✓ Incluído' : markMetric === 'excluded' ? '× Excluído' : '⏳ Pendente'}
                       </span>
                     </div>
+                    {#if getEventCriterionTitle(details)}
+                      <p class="timelineCriterion">
+                        Critério de exclusão: <strong>{getEventCriterionTitle(details)}</strong>
+                      </p>
+                    {/if}
 
                   <!-- CASO 3: RECLASSIFICAÇÃO INDIVIDUAL (reclassify) -->
                   {:else if h.action === 'reclassify'}
@@ -577,6 +653,11 @@
                           {newMetric === 'included' ? '✓ Incluído' : newMetric === 'excluded' ? '× Excluído' : '⏳ Pendente'}
                         </span>
                       </div>
+                    {/if}
+                    {#if getEventCriterionTitle(details)}
+                      <p class="timelineCriterion">
+                        Critério de exclusão: <strong>{getEventCriterionTitle(details)}</strong>
+                      </p>
                     {/if}
 
                   <!-- CASO 4: MIGRAÇÃO DE CATEGORIA (migrate_category) -->
@@ -642,16 +723,18 @@
 
                   <!-- CASO 6: EDIÇÃO DE METADADOS (update_field) -->
                   {:else if h.action === 'update_field'}
-                    {@const fieldName = details.field === 'year' ? 'Ano de Publicação' : details.field === 'tags' ? 'Tags do Artigo' : details.field === 'notes' ? 'Anotações' : (details.field || 'Metadado')}
+                    {@const fieldName = details.field === 'year' ? 'Ano de Publicação' : details.field === 'tags' ? 'Tags do Artigo' : details.field === 'notes' ? 'Anotações' : details.field === 'reviewed' ? 'Revisão (Snowballing)' : (details.field || 'Metadado')}
+                    {@const oldValue = details.oldValue !== undefined ? details.oldValue : details.from}
+                    {@const newValue = details.newValue !== undefined ? details.newValue : (details.to !== undefined ? details.to : details.value)}
                     <p class="timelineNarrative">
-                      ✏️ O campo <strong>"{fieldName}"</strong> foi modificado.
+                      ✏️ O campo <strong>"{fieldName}"</strong> foi modificado{#if details.phaseLabel} na fase <strong>"{getPhaseTitle(details.phaseLabel)}"</strong>{/if}.
                     </p>
                     <div class="timelineFieldDiff">
-                      {#if details.oldValue !== undefined && details.oldValue !== null}
-                        <span class="diffOld">Antes: <s>{String(details.oldValue || '—')}</s></span>
+                      {#if oldValue !== undefined && oldValue !== null && oldValue !== ''}
+                        <span class="diffOld">Antes: <s>{formatFieldValue(details.field, oldValue)}</s></span>
                         <span class="diffArrow">➔</span>
                       {/if}
-                      <span class="diffNew">Novo: <strong>{String(details.newValue ?? details.value ?? '—')}</strong></span>
+                      <span class="diffNew">Novo: <strong>{formatFieldValue(details.field, newValue)}</strong></span>
                     </div>
 
                   <!-- CASO 7: REMOÇÃO DE MARCAÇÃO (unmark) -->
@@ -681,6 +764,18 @@
                         {/each}
                       </div>
                     {/if}
+                  {/if}
+
+                  <!-- Demais detalhes gravados no evento que o cartão acima não mostra -->
+                  {#if getExtraDetails(h.action, details).length > 0}
+                    <div class="timelineDetailsChips timelineExtraDetails">
+                      {#each getExtraDetails(h.action, details) as [k, v]}
+                        <span class="detailChip">
+                          <span class="chipKey">{translateDetailKey(k)}:</span>
+                          <span class="chipVal">{translateDetailValue(k, v)}</span>
+                        </span>
+                      {/each}
+                    </div>
                   {/if}
                 </div>
               </div>
@@ -739,3 +834,19 @@
     </div>
   </div>
 {/if}
+
+<style>
+  .timelineCriterion {
+    margin: 8px 0 0;
+    padding: 6px 10px;
+    border-left: 3px solid #dc2626;
+    border-radius: 4px;
+    background: #fef2f2;
+    color: #7f1d1d;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .timelineExtraDetails {
+    margin-top: 8px;
+  }
+</style>

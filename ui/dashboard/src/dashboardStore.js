@@ -394,7 +394,7 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
       return;
     }
 
-    const project = res;
+    let project = res;
     projectStore.set(project);
 
     let consolidatedPapers = [];
@@ -857,6 +857,62 @@ export async function savePaperEditAction(paperId, fields = {}) {
   }
 }
 
+// Fase que recebe a triagem: a fase ativa não concluída ou a primeira não
+// concluída (a mesma regra de requestPaperBulkOutcomeAction e da aba Artigos).
+export function getTriagePhase(project = get(projectStore)) {
+  const phases = Array.isArray(project?.phases) ? project.phases : [];
+  return phases.find(p => p.label === project?.activePhaseLabel && !p.completed)
+    || phases.find(p => !p.completed)
+    || null;
+}
+
+// Troca de categoria pelo modal "Editar artigo" (ea770c5 da main), adaptada à
+// classificação por fase: vale para a fase de triagem e passa pelos mesmos
+// caminhos da triagem (critério obrigatório para exclusão, bloqueio de herdados,
+// "Sem categoria" = retirar o artigo da fase, com confirmação).
+export async function changePaperCategoryFromEditAction(paper, categoryLabel = "") {
+  if (!paper || (!paper.id && paper.id !== 0)) return;
+  const project = get(projectStore);
+  const targetPhase = getTriagePhase(project);
+  if (!targetPhase || isPhaseCompleted(targetPhase)) {
+    showNotice("Não há fase aberta para trocar a categoria do artigo.", "warning");
+    return;
+  }
+  const freshPaper = get(papersStore).find(p => String(p.id) === String(paper.id)) || paper;
+  if (isPaperLockedInActivePhase(freshPaper, targetPhase.label)) {
+    showNotice("Artigos herdados de fases anteriores são validados e não podem ter sua categoria trocada.", "warning");
+    return;
+  }
+
+  if (!categoryLabel) {
+    await unmarkSinglePaperAction(freshPaper, targetPhase.label);
+    return;
+  }
+
+  const categories = Array.isArray(project?.categories) ? project.categories : [];
+  const category = categories.find(item => item.label === categoryLabel);
+  const allowedLabels = new Set(Array.isArray(targetPhase.categories) ? targetPhase.categories : []);
+  if (!category || !allowedLabels.has(category.label)) {
+    showNotice(`A categoria escolhida não está vinculada à fase “${targetPhase.title || targetPhase.label}”.`, "warning");
+    return;
+  }
+
+  const outcome = normalizeCategoryMetricType(category.metricType, inferMetricTypeFromCategory(category));
+  selectedPaperIdsStore.set(new Set([String(freshPaper.id)]));
+  if (outcome === "excluded") {
+    bulkCategoryModalStore.set({
+      outcome,
+      categories: [category],
+      selectedCount: 1,
+      targetPhaseLabel: targetPhase.label,
+      source: "paper_edit_modal"
+    });
+    isBulkCategoryModalOpenStore.set(true);
+    return;
+  }
+  await applyPaperBulkCategoryAction(category, outcome, targetPhase.label, null, { source: "paper_edit_modal" });
+}
+
 // Busca metadados pelo DOI (OpenAlex, Semantic Scholar, CrossRef) via background.js.
 // Devolve { ok, enriched?, message }; quem chama decide o que preencher no formulário.
 export async function enrichPaperMetadataFromDoiAction({ doi, title, year } = {}) {
@@ -1121,23 +1177,12 @@ export function requestPaperBulkOutcomeAction(outcome, targetPhaseLabel = null) 
   isBulkCategoryModalOpenStore.set(true);
 }
 
-// Confirma a exclusão escolhida no modal: usa um critério existente da
-// categoria ou cria um novo (gravado na categoria do projeto) antes de excluir.
-export async function confirmPaperExclusionAction({
-  categoryLabel,
-  criterionId = null,
-  newCriterionTitle = "",
-  targetPhaseLabel = null,
-} = {}) {
+// Resolve o critério de exclusão escolhido num formulário: um critério existente
+// da categoria ou um novo (gravado na categoria do projeto). Usado pelo modal de
+// exclusão da triagem e pela transferência entre categorias.
+// Devolve { ok: true, criterion } ou { ok: false, field, message }.
+async function resolveExclusionCriterion(category, { criterionId = null, newCriterionTitle = "" } = {}) {
   const rawProject = get(projectStore);
-  const modalData = get(bulkCategoryModalStore);
-  const allowedCategories = Array.isArray(modalData?.categories) ? modalData.categories : [];
-  const category = allowedCategories.find(item => item.label === categoryLabel)
-    || (Array.isArray(rawProject?.categories) ? rawProject.categories : []).find(item => item.label === categoryLabel);
-  if (!category) {
-    return { ok: false, field: "category", message: "Selecione a categoria de exclusão." };
-  }
-
   let criterion = null;
   if (criterionId === "__new__" || (!criterionId && newCriterionTitle)) {
     const title = String(newCriterionTitle || "").trim();
@@ -1169,12 +1214,36 @@ export async function confirmPaperExclusionAction({
   if (!criterion) {
     return { ok: false, field: "criterion", message: "Selecione um critério de exclusão." };
   }
+  return { ok: true, criterion };
+}
 
-  await applyPaperBulkCategoryAction(category, "excluded", targetPhaseLabel, criterion);
+// Confirma a exclusão escolhida no modal: usa um critério existente da
+// categoria ou cria um novo (gravado na categoria do projeto) antes de excluir.
+export async function confirmPaperExclusionAction({
+  categoryLabel,
+  criterionId = null,
+  newCriterionTitle = "",
+  targetPhaseLabel = null,
+} = {}) {
+  const rawProject = get(projectStore);
+  const modalData = get(bulkCategoryModalStore);
+  const allowedCategories = Array.isArray(modalData?.categories) ? modalData.categories : [];
+  const category = allowedCategories.find(item => item.label === categoryLabel)
+    || (Array.isArray(rawProject?.categories) ? rawProject.categories : []).find(item => item.label === categoryLabel);
+  if (!category) {
+    return { ok: false, field: "category", message: "Selecione a categoria de exclusão." };
+  }
+
+  const resolved = await resolveExclusionCriterion(category, { criterionId, newCriterionTitle });
+  if (!resolved.ok) return resolved;
+
+  await applyPaperBulkCategoryAction(category, "excluded", targetPhaseLabel, resolved.criterion, {
+    source: modalData?.source || undefined
+  });
   return { ok: true };
 }
 
-export async function applyPaperBulkCategoryAction(category, requestedOutcome, targetPhaseLabel = null, criterion = null) {
+export async function applyPaperBulkCategoryAction(category, requestedOutcome, targetPhaseLabel = null, criterion = null, { source } = {}) {
   const project = get(projectStore);
   const phases = Array.isArray(project.phases) ? project.phases : [];
   const targetPhase = targetPhaseLabel
@@ -1235,7 +1304,8 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
         classifiedAt,
         project.categories,
         phaseTags,
-        criterion
+        criterion,
+        source
       );
       const paperKey = String(nextPaper.id);
       if (processedIds.has(paperKey)) continue;
@@ -1762,7 +1832,8 @@ export async function deletePhaseAction(phaseLabel) {
   await storage.deletePhase(project.id, phaseLabel);
   // Limpa o que apontava para a fase removida antes de recarregar (5dfeb6f/6c3affd).
   if (get(expandedCompletedPhaseStore) === phaseLabel) expandedCompletedPhaseStore.set(null);
-  if (get(paperPhaseFilterStore) === phaseLabel) paperPhaseFilterStore.set('active');
+  // O filtro volta para a fase atual com o toggle "Artigos da fase atual" religado.
+  if (get(paperPhaseFilterStore) === phaseLabel) setPaperFilterCurrentPhase(true);
   if (get(overviewMetricScopeStore) === phaseLabel) overviewMetricScopeStore.set('all');
   selectedPaperIdsStore.set(new Set());
   await loadDashboardState(true, { projectId: project.id });
@@ -2008,7 +2079,7 @@ export function closeCategoryTransferModal() {
 export async function transferPapersBetweenCategoriesAction(
   sourceCategoryLabel,
   targetCategoryLabel,
-  { phaseLabel = null, paperIds = null } = {}
+  { phaseLabel = null, paperIds = null, criterionId = null, newCriterionTitle = "" } = {}
 ) {
   const rawProject = get(projectStore);
   if (!rawProject?.id) throw new Error("Nenhum projeto ativo.");
@@ -2081,6 +2152,29 @@ export async function transferPapersBetweenCategoriesAction(
   const targetColor = normalizeHexColor(targetCategory.color, targetCategory.color || "#2563eb");
   const classifiedAt = new Date().toISOString();
 
+  // Destino de exclusão: o critério é obrigatório, como no modal de exclusão da
+  // triagem (existente ou novo). O erro volta com `field` para o formulário.
+  let criterion = null;
+  if (targetMetricType === "excluded") {
+    const resolved = await resolveExclusionCriterion(targetCategory, { criterionId, newCriterionTitle });
+    if (!resolved.ok) {
+      const error = new Error(resolved.message);
+      error.field = resolved.field;
+      throw error;
+    }
+    criterion = resolved.criterion;
+  }
+  // Mesmo formato que createBulkClassifiedPaper grava na classificação da fase.
+  const applyCriterion = (classification) => {
+    const { criterionId: _oldId, criterionSnapshot: _oldSnapshot, ...base } = classification || {};
+    if (!criterion) return base;
+    return {
+      ...base,
+      criterionId: criterion.id || criterion.label,
+      criterionSnapshot: { title: criterion.title || criterion.label, version: criterion.version || 1 },
+    };
+  };
+
   let rawContext = {};
   try {
     rawContext = await storage.get(["highlightedLinks", "svat_papers"]);
@@ -2102,7 +2196,7 @@ export async function transferPapersBetweenCategoriesAction(
     if (phaseLabel) {
       if (prevClassifications[phaseLabel]) {
         prevClassifications[phaseLabel] = {
-          ...prevClassifications[phaseLabel],
+          ...applyCriterion(prevClassifications[phaseLabel]),
           categoryLabel: targetCategory.label,
           outcome: targetMetricType,
           classifiedAt
@@ -2118,7 +2212,7 @@ export async function transferPapersBetweenCategoriesAction(
       for (const [pKey, classif] of Object.entries(prevClassifications)) {
         if (classif && String(classif.categoryLabel || "").trim().toLowerCase() === String(sourceCategoryLabel).trim().toLowerCase()) {
           prevClassifications[pKey] = {
-            ...classif,
+            ...applyCriterion(classif),
             categoryLabel: targetCategory.label,
             outcome: targetMetricType,
             classifiedAt
@@ -2152,6 +2246,10 @@ export async function transferPapersBetweenCategoriesAction(
         category: targetCategory.label,
         metricType: targetMetricType,
         phaseLabel: phaseLabel || nextPaper.phaseLabel || null,
+        ...(criterion ? {
+          criterionId: criterion.id || criterion.label,
+          criterionTitle: criterion.title || criterion.label,
+        } : {}),
         previousCategory: sourceCategoryLabel,
         previousStatus: prevStatus,
         source: "category_transfer_tool"
