@@ -513,7 +513,8 @@ class Paper {
   // Note: these formatters are best-effort and intentionally lightweight.
   // They are meant to be used by UI helpers like "Download Citations".
   _firstAuthorLastName() {
-    const a = (this.authors && this.authors[0]) ? String(this.authors[0]) : (this.authorsRaw || "");
+    const firstAuthor = this.authors?.[0];
+    const a = firstAuthor ? String(typeof firstAuthor === "string" ? firstAuthor : firstAuthor.name || "") : (this.authorsRaw || "");
     const cleaned = a.replace(/\s+et\s+al\.?/i, "").trim();
     const parts = cleaned.split(/[\s,]+/).filter(Boolean);
     return parts.length ? parts[parts.length - 1].toLowerCase().replace(/[^a-z0-9]+/gi, "") : "paper";
@@ -524,22 +525,40 @@ class Paper {
     return `${this._firstAuthorLastName()}${y}`.replace(/[^a-zA-Z0-9]+/g, "");
   }
 
-  toBibTeX() {
-    const key = this._bibKey() || "paper";
-    const title = (this.title || "").replace(/[{}]/g, "");
+  toBibTeX(key = this._bibKey() || "paper") {
+    const bibValue = value => String(value).replace(/[{}]/g, brace =>
+      brace === "{" ? "\\textbraceleft{}" : "\\textbraceright{}"
+    );
+    const title = bibValue(this.title || "");
     const year = this.year ? String(this.year) : "";
     const author = Array.isArray(this.authors) && this.authors.length
-      ? this.authors.join(" and ")
+      ? this.authors.map(item => typeof item === "string" ? item : item?.name || "").filter(Boolean).join(" and ")
       : (this.authorsRaw || "");
-    const url = this.url || "";
     return [
       `@article{${key},`,
       `  title={${title}},`,
-      author ? `  author={${author}},` : null,
-      year ? `  year={${year}},` : null,
-      url ? `  url={${url}},` : null,
+      author ? `  author={${bibValue(author)}},` : null,
+      year ? `  year={${bibValue(year)}},` : null,
+      this.publication ? `  note={${bibValue(this.publication)}},` : null,
+      this.publisher ? `  publisher={${bibValue(this.publisher)}},` : null,
+      this.doi ? `  doi={${bibValue(this.doi)}},` : null,
+      this.url ? `  url={${bibValue(this.url)}},` : null,
+      this.abstract ? `  abstract={${bibValue(this.abstract)}},` : null,
       `}`
     ].filter(Boolean).join("\n");
+  }
+
+  static toBibTeX(papers) {
+    const usedKeys = new Set();
+    return papers.map(data => {
+      const paper = data instanceof Paper ? data : Paper.fromJSON(data);
+      const base = paper._bibKey() || "paper";
+      let key = base;
+      let suffix = 2;
+      while (usedKeys.has(key.toLowerCase())) key = `${base}${suffix++}`;
+      usedKeys.add(key.toLowerCase());
+      return paper.toBibTeX(key);
+    }).join("\n\n");
   }
 
   toAPA() {
@@ -615,8 +634,6 @@ class Paper {
     return new Paper(data);
   }
 }
-
-
 
 function normalizeCategoryCriteria(value) {
   // Critérios novos preservam identificador e versão; textos antigos continuam válidos.

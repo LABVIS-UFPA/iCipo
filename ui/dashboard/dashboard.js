@@ -10,6 +10,7 @@ import {
   slugify,
 } from '../../core/utils.mjs';
 import { storage, ICIPO_DATA_REVISION_KEY } from '../../infrastructure/storage.mjs';
+import { Paper } from '../../core/entities.mjs';
 
 let state = null;
 let currentSnowballParentId = null;
@@ -2624,14 +2625,12 @@ async function renderPapersTable() {
       : "";
 
     const activePhaseLabel = state?.project?.activePhaseLabel || "";
-    const belongsToActivePhase = !activePhaseLabel || paperBelongsToPhase(p, activePhaseLabel);
-    const rowCheckDisabled = belongsToActivePhase ? "" : 'disabled title="Artigo de outra fase: disponível apenas para consulta"';
     const phaseDisplay = getPaperOriginPhaseTitle(p);
     const phaseReviewed = getPaperReviewedForPhase(p, activePhaseLabel);
 
     rowsHtml += `
       <tr class="${rowClass}" ${rowStyle}>
-        <td><input type="checkbox" class="rowCheck" data-id="${escapeHtml(p.id)}" ${rowCheckDisabled} /></td>
+        <td><input type="checkbox" class="rowCheck" data-id="${escapeHtml(p.id)}" /></td>
         <td>
           <div class="paperTitleWrap" style="display: flex; gap: 6px; align-items: flex-start;">
             <button type="button" class="btn ghost small editPaperBtn" data-edit-id="${escapeHtml(p.id)}" title="Editar artigo" style="padding: 0 4px; margin-top: -2px; flex-shrink: 0;">✏️</button>
@@ -2879,6 +2878,38 @@ function getSelectedRenderedPapers() {
     .filter(Boolean);
 }
 
+function selectionIncludesOtherPhase(papers) {
+  const activePhaseLabel = state?.project?.activePhaseLabel;
+  return Boolean(activePhaseLabel && papers.some(paper => !paperBelongsToPhase(paper, activePhaseLabel)));
+}
+
+function exportSelectedPapers() {
+  const papers = getSelectedRenderedPapers();
+  if (!papers.length) {
+    setPaperBulkStatus("Selecione pelo menos um artigo para exportar.", "error");
+    return;
+  }
+
+  let url;
+  let link;
+  try {
+    const bibtex = Paper.toBibTeX(papers);
+    url = URL.createObjectURL(new Blob([bibtex], { type: "application/x-bibtex;charset=utf-8" }));
+    link = document.createElement("a");
+    link.href = url;
+    link.download = "icipo_artigos.bib";
+    document.body.appendChild(link);
+    link.click();
+    setPaperBulkStatus(`${papers.length} artigo${papers.length === 1 ? "" : "s"} preparado${papers.length === 1 ? "" : "s"} para exportação.`, "success");
+  } catch (error) {
+    console.warn("paper BibTeX export failed", error);
+    setPaperBulkStatus("Não foi possível exportar os artigos em BibTeX.", "error");
+  } finally {
+    link?.remove();
+    if (url) URL.revokeObjectURL(url);
+  }
+}
+
 function setPaperBulkStatus(message = "", tone = "", autoClear = true) {
   clearTimeout(paperBulkStatusTimer);
   paperBulkStatusTimer = null;
@@ -2913,6 +2944,10 @@ function updatePaperBulkActionState() {
   const classifiableCount = selectedPapers.length;
   const activePhase = getActivePhaseForPaperBulkActions();
   const phaseLocked = !activePhase || isPhaseCompleted(activePhase);
+  const includesOtherPhase = selectionIncludesOtherPhase(selectedPapers);
+
+  const exportButton = document.getElementById("btnExportSelectedPapers");
+  if (exportButton) exportButton.disabled = paperBulkBusy || selectedPapers.length === 0;
 
   const selectionCount = document.getElementById("paperSelectionCount");
   if (selectionCount) {
@@ -2929,7 +2964,7 @@ function updatePaperBulkActionState() {
     const outcome = normalizeCategoryMetricType(button.dataset.paperBulkOutcome, "pending");
     const categories = getActivePhaseCategoriesForOutcome(outcome);
     const copy = PAPER_BULK_ACTION_COPY[outcome] || PAPER_BULK_ACTION_COPY.pending;
-    const disabled = paperBulkBusy || phaseLocked || classifiableCount === 0;
+    const disabled = paperBulkBusy || phaseLocked || classifiableCount === 0 || includesOtherPhase;
 
     button.disabled = disabled;
     button.classList.toggle("paperBulkOutcomeBtn--unavailable", categories.length === 0);
@@ -2940,6 +2975,8 @@ function updatePaperBulkActionState() {
       button.title = "A fase ativa está concluída. Crie a próxima fase ou reabra a atual antes de alterar a triagem.";
     } else if (!selectedChecks.length) {
       button.title = "Selecione pelo menos um artigo.";
+    } else if (includesOtherPhase) {
+      button.title = "Selecione apenas artigos da fase ativa para classificá-los.";
     } else if (!categories.length) {
       button.title = `A fase ativa não possui uma categoria vinculada ao resultado ${copy.result}.`;
     } else if (categories.length === 1) {
@@ -2951,13 +2988,15 @@ function updatePaperBulkActionState() {
 
   const unmarkButton = document.getElementById("btnBulkDeleteMarked");
   if (unmarkButton) {
-    unmarkButton.disabled = paperBulkBusy || phaseLocked || selectedChecks.length === 0;
+    unmarkButton.disabled = paperBulkBusy || phaseLocked || selectedChecks.length === 0 || includesOtherPhase;
     if (!activePhase) {
       unmarkButton.title = "Crie uma fase antes de remover marcações.";
     } else if (isPhaseCompleted(activePhase)) {
       unmarkButton.title = "A fase ativa está concluída e não pode ser alterada.";
     } else if (!selectedChecks.length) {
       unmarkButton.title = "Selecione pelo menos um artigo.";
+    } else if (includesOtherPhase) {
+      unmarkButton.title = "Selecione apenas artigos da fase ativa para removê-los.";
     } else {
       unmarkButton.title = "Excluir os artigos selecionados da base e retirar suas marcações, sem classificá-los como excluídos.";
     }
@@ -3261,6 +3300,10 @@ async function requestPaperBulkOutcome(outcome) {
     alert("A fase ativa está concluída. Crie a próxima fase ou reabra a atual antes de alterar a triagem.");
     return;
   }
+  if (selectionIncludesOtherPhase(selectedPapers)) {
+    alert("Selecione apenas artigos da fase ativa para classificá-los.");
+    return;
+  }
 
   const classifiablePapers = selectedPapers;
 
@@ -3308,6 +3351,10 @@ async function applyPaperBulkCategory(category, requestedOutcome, criterion = nu
   const selectedPapers = getSelectedRenderedPapers();
   if (!selectedPapers.length) {
     alert("Selecione pelo menos 1 artigo.");
+    return;
+  }
+  if (selectionIncludesOtherPhase(selectedPapers)) {
+    alert("Selecione apenas artigos da fase ativa para classificá-los.");
     return;
   }
 
@@ -3431,6 +3478,10 @@ async function bulkDeleteMarkedSelected() {
   const ids = selectedPaperIds();
   if (!ids.length) {
     alert("Selecione pelo menos 1 artigo.");
+    return;
+  }
+  if (selectionIncludesOtherPhase(getSelectedRenderedPapers())) {
+    alert("Selecione apenas artigos da fase ativa para removê-los.");
     return;
   }
 
@@ -3651,6 +3702,7 @@ function bindEvents() {
   $$('[data-paper-bulk-outcome]').forEach(button => {
     button.addEventListener("click", () => requestPaperBulkOutcome(button.dataset.paperBulkOutcome));
   });
+  $("#btnExportSelectedPapers")?.addEventListener("click", exportSelectedPapers);
   $("#btnBulkDeleteMarked")?.addEventListener("click", () => bulkDeleteMarkedSelected());
 
   $("#btnClosePaperBulkCategory")?.addEventListener("click", closePaperBulkCategoryModal);

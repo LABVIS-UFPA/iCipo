@@ -17,6 +17,7 @@ Plugin para Chrome que auxilia a marcação e organização de links durante o p
 - UI para gerenciar projetos (criar, renomear, remover, definir projeto atual) — lógica frontend implementada em `ui/projects/projects.js`.
 - Popup e página de opções com navegação para Dashboard e Projetos.
 - Contrato de mensagens básico entre frontend e background (ex.: `projects.list`, `projects.create`, `projects.rename`, `projects.remove`, `projects.setCurrent`).
+- No dashboard, filtre e selecione artigos para baixá-los em **Exportar BibTeX**. O arquivo usa os metadados disponíveis; autores armazenados como texto livre são exportados sem interpretação. Alterar ou remover artigos continua restrito à fase ativa.
 
 ---
 
