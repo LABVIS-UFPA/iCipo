@@ -263,7 +263,7 @@ Uma Revisão Sistemática típica conduzida com o auxílio do iCipó segue o seg
 4. **Triagem no Dashboard:** No painel de **Artigos**, utilize a busca textual ou os filtros por fase/situação. Faça edições inline de ano e tags, ou realize inclusões e exclusões em lote com as *Bulk Actions*.
 5. **Condução de Snowballing:** Para artigos incluídos que necessitem de expansão, clique em **"Iniciar Snowballing"**. Vá ao Google Scholar, explore as citações ou referências e marque os novos artigos. A linhagem pai-filho será associada automaticamente.
 6. **Conclusão de Fase e Rastreabilidade:** Conclua a fase atual no painel de **Fases**. Os artigos processados serão arquivados com seus desfechos registrados, travando o histórico daquela etapa para garantir integridade científica.
-7. **Exportação de Dados:** Na aba de **Configurações**, gere o arquivo de backup consolidado `storage_backup.json` contendo todos os projetos, fases, categorias e histórico completo de artigos e citações para análise quantitativa externa (ex.: R, Python, Excel, VOSviewer).
+7. **Exportação de Dados:** Na aba de **Artigos** do Dashboard, filtre e selecione artigos de qualquer fase para baixá-los em **Exportar BibTeX** (`icipo_artigos.bib`, usando os metadados disponíveis; autores armazenados como texto livre são exportados sem interpretação, enquanto alterar ou remover artigos continua restrito à fase ativa). Na aba de **Configurações**, gere o arquivo de backup consolidado `storage_backup.json` contendo todos os projetos, fases, categorias e histórico completo de artigos e citações para análise quantitativa externa (ex.: R, Python, Excel, VOSviewer).
 
 ---
 
