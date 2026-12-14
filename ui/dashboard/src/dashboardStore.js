@@ -1,6 +1,6 @@
 import { writable, derived, get } from 'svelte/store';
 import { storage, ICIPO_DATA_REVISION_KEY } from '../../../infrastructure/storage.mjs';
-import { Project } from '../../../core/entities.mjs';
+import { Project, Paper } from '../../../core/entities.mjs';
 import {
   normalizeUrl,
   normalizeHexColor,
@@ -15,6 +15,7 @@ import {
   normalizeCategoryMetricType,
   inferMetricTypeFromCategory,
   paperMatchesFilters,
+  paperBelongsToPhase,
   getMergedPapers,
   isPaperLockedInActivePhase,
   findPaperIndexForBulk,
@@ -793,6 +794,39 @@ export function setBulkStatus(message = '', tone = '', autoClear = true) {
   }
 }
 
+function selectionIncludesOtherPhase(papers, phaseLabel) {
+  return Boolean(phaseLabel && papers.some(paper => !paperBelongsToPhase(paper, phaseLabel)));
+}
+
+export function exportSelectedPapersAction(orderedPapers = null) {
+  const selectedIds = get(selectedPaperIdsStore);
+  const sourcePapers = Array.isArray(orderedPapers) ? orderedPapers : get(filteredPapersStore);
+  const papers = sourcePapers.filter(p => selectedIds.has(String(p.id)));
+  if (!papers.length) {
+    setBulkStatus("Selecione pelo menos um artigo para exportar.", "error");
+    return;
+  }
+
+  let url;
+  let link;
+  try {
+    const bibtex = Paper.toBibTeX(papers);
+    url = URL.createObjectURL(new Blob([bibtex], { type: "application/x-bibtex;charset=utf-8" }));
+    link = document.createElement("a");
+    link.href = url;
+    link.download = "icipo_artigos.bib";
+    document.body.appendChild(link);
+    link.click();
+    setBulkStatus(`${papers.length} artigo${papers.length === 1 ? "" : "s"} preparado${papers.length === 1 ? "" : "s"} para exportação.`, "success");
+  } catch (error) {
+    console.warn("paper BibTeX export failed", error);
+    setBulkStatus("Não foi possível exportar os artigos em BibTeX.", "error");
+  } finally {
+    link?.remove();
+    if (url) URL.revokeObjectURL(url);
+  }
+}
+
 export async function updatePaperFieldAction(paperId, field, val) {
   const papers = get(papersStore);
   const target = papers.find(p => String(p.id) === String(paperId));
@@ -1208,6 +1242,12 @@ export function requestPaperBulkOutcomeAction(outcome, targetPhaseLabel = null) 
     return;
   }
 
+  const selectedPapers = get(papersStore).filter(p => selectedIds.has(String(p.id)));
+  if (selectionIncludesOtherPhase(selectedPapers, targetPhase.label)) {
+    showNotice("Selecione apenas artigos da fase ativa para classificá-los.", "warning");
+    return;
+  }
+
   const allowedLabels = new Set(Array.isArray(targetPhase.categories) ? targetPhase.categories : []);
   const matchingCategories = (Array.isArray(project.categories) ? project.categories : [])
     .filter(cat => allowedLabels.has(cat.label))
@@ -1324,6 +1364,22 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
 
   if (!selectedPapers.length) {
     showNotice("Selecione pelo menos 1 artigo.", "warning");
+    return;
+  }
+
+  if (selectionIncludesOtherPhase(selectedPapers, targetLabel)) {
+    showNotice("Selecione apenas artigos da fase ativa para removê-los.", "warning");
+    return;
+  }
+
+  if (!selectedPapers.length) {
+    showNotice("Selecione pelo menos 1 artigo.", "warning");
+    return;
+  }
+
+  if (selectionIncludesOtherPhase(selectedPapers, targetPhase.label)) {
+    showNotice("Selecione apenas artigos da fase ativa para classificá-los.", "warning");
+    closePaperBulkCategoryModal();
     return;
   }
 
@@ -1466,6 +1522,16 @@ export async function bulkDeleteMarkedSelectedAction(targetPhaseLabel = null) {
 
   const papers = get(papersStore);
   let selectedPapers = papers.filter(p => selectedIds.has(String(p.id)));
+
+  if (!selectedPapers.length) {
+    showNotice("Selecione pelo menos 1 artigo.", "warning");
+    return;
+  }
+
+  if (selectionIncludesOtherPhase(selectedPapers, targetLabel)) {
+    showNotice("Selecione apenas artigos da fase ativa para removê-los.", "warning");
+    return;
+  }
 
   const lockedPapers = selectedPapers.filter(p => isPaperLockedInActivePhase(p, targetLabel));
   if (lockedPapers.length > 0) {

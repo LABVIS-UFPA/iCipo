@@ -32,7 +32,8 @@
     openHistoryModal,
     openPaperEditModal,
     requestPaperBulkOutcomeAction,
-    bulkDeleteMarkedSelectedAction
+    bulkDeleteMarkedSelectedAction,
+    exportSelectedPapersAction
   } from "../dashboardStore.js";
   import {
     fmtDate,
@@ -139,7 +140,6 @@
       category
     );
     const phaseDisplay = getPaperOriginPhaseTitle(p, phases, activePhaseLabel);
-    const belongsToBulkPhase = !bulkPhaseLabel || paperBelongsToPhase(p, bulkPhaseLabel);
     const reviewed = getPaperReviewedForPhase(p, activePhaseLabel);
     const readOnly = isReadOnlyPaper(p);
     const categoryDisplayLabel = p.autoDuplicate
@@ -156,7 +156,6 @@
       metricLabel: getPaperMetricLabel(metricType),
       criterion,
       phaseDisplay,
-      belongsToBulkPhase,
       reviewed,
       readOnly,
       categoryDisplayLabel,
@@ -165,11 +164,12 @@
     };
   });
 
+  $: paperBulkBusy = $paperBulkStatusStore.tone === "loading";
   $: selectedIds = $selectedPaperIdsStore;
-  $: selectableIds = rows
-    .filter(p => !bulkPhaseLabel || paperBelongsToPhase(p, bulkPhaseLabel))
-    .map(p => String(p.id));
-  $: selectedVisibleCount = selectableIds.filter(id => selectedIds.has(id)).length;
+  $: selectableIds = rows.map(p => String(p.id));
+  $: selectedRows = rows.filter(p => selectedIds.has(String(p.id)));
+  $: selectedVisibleCount = selectedRows.length;
+  $: includesOtherPhase = Boolean(bulkPhaseLabel && selectedRows.some(p => !paperBelongsToPhase(p, bulkPhaseLabel)));
   $: allChecked = selectableIds.length > 0 && selectedVisibleCount === selectableIds.length;
   $: isIndeterminate = selectedVisibleCount > 0 && !allChecked;
 
@@ -291,28 +291,36 @@
     return parts;
   })();
 
-  function getBulkOutcomeInfo(outcome, selectedCount) {
+  function getBulkOutcomeInfo(outcome, selectedCount, hasOtherPhase, busy, phase, phaseLocked, projectCategories) {
     const copy = PAPER_BULK_ACTION_COPY[outcome] || PAPER_BULK_ACTION_COPY.pending;
-    const allowed = new Set(Array.isArray(bulkPhase?.categories) ? bulkPhase.categories : []);
-    const matching = bulkPhase
-      ? categories
+    const allowed = new Set(Array.isArray(phase?.categories) ? phase.categories : []);
+    const matching = phase
+      ? projectCategories
           .filter(c => allowed.has(c.label))
           .filter(c => normalizeCategoryMetricType(c.metricType, inferMetricTypeFromCategory(c)) === outcome)
       : [];
     const info = {
       label: copy.button,
-      disabled: isPhaseLocked || selectedCount === 0,
-      unavailable: Boolean(bulkPhase) && matching.length === 0,
+      disabled: busy || phaseLocked || selectedCount === 0 || hasOtherPhase,
+      unavailable: Boolean(phase) && matching.length === 0,
       title: ""
     };
-    if (!bulkPhase) info.title = "Crie uma fase antes de classificar artigos.";
-    else if (isPhaseLocked) info.title = "A fase ativa está concluída. Crie a próxima fase ou reabra a atual antes de alterar a triagem.";
+    if (!phase) info.title = "Crie uma fase antes de classificar artigos.";
+    else if (phaseLocked) info.title = "A fase ativa está concluída. Crie a próxima fase ou reabra a atual antes de alterar a triagem.";
     else if (!selectedCount) info.title = "Selecione pelo menos um artigo.";
+    else if (hasOtherPhase) info.title = "Selecione apenas artigos da fase ativa para classificá-los.";
     else if (!matching.length) info.title = `A fase ativa não possui uma categoria vinculada ao resultado ${copy.result}.`;
     else if (matching.length === 1) info.title = `${copy.button} usando a categoria “${matching[0].title || matching[0].label}”.`;
     else info.title = `${copy.button}: escolha uma das ${matching.length} categorias compatíveis da fase ativa.`;
     return info;
   }
+
+  $: bulkOutcomeInfos = Object.fromEntries(
+    BULK_OUTCOMES.map(outcome => [
+      outcome,
+      getBulkOutcomeInfo(outcome, selectedVisibleCount, includesOtherPhase, paperBulkBusy, bulkPhase, isPhaseLocked, categories)
+    ])
+  );
 
   $: unmarkTitle = !bulkPhase
     ? "Crie uma fase antes de remover marcações."
@@ -320,7 +328,13 @@
       ? "A fase ativa está concluída e não pode ser alterada."
       : (selectedVisibleCount === 0
         ? "Selecione pelo menos um artigo."
-        : `Retirar os artigos selecionados da fase “${bulkPhase.title || bulkPhase.label}”, sem classificá-los como excluídos.`));
+        : (includesOtherPhase
+          ? "Selecione apenas artigos da fase ativa para removê-los."
+          : `Retirar os artigos selecionados da fase “${bulkPhase.title || bulkPhase.label}”, sem classificá-los como excluídos.`)));
+
+  function handleExportBibTeX() {
+    exportSelectedPapersAction(rows);
+  }
 
   function handleBulkOutcome(outcome) {
     if (!bulkPhaseLabel) return;
@@ -427,9 +441,20 @@
       </span>
 
       <button
+        id="btnExportSelectedPapers"
+        class="btn paperBulkExportBtn"
+        type="button"
+        disabled={paperBulkBusy || selectedVisibleCount === 0}
+        title="Exportar os artigos selecionados em BibTeX"
+        on:click={handleExportBibTeX}
+      >
+        Exportar BibTeX
+      </button>
+
+      <button
         class="btn paperBulkUnmarkBtn"
         type="button"
-        disabled={isPhaseLocked || selectedVisibleCount === 0}
+        disabled={paperBulkBusy || isPhaseLocked || selectedVisibleCount === 0 || includesOtherPhase}
         title={unmarkTitle}
         on:click={handleBulkUnmark}
       >
@@ -439,7 +464,7 @@
       <span class="paperBulkDivider" aria-hidden="true"></span>
 
       {#each BULK_OUTCOMES as outcome (outcome)}
-        {@const info = getBulkOutcomeInfo(outcome, selectedVisibleCount)}
+        {@const info = bulkOutcomeInfos[outcome]}
         <button
           class="btn paperBulkOutcomeBtn paperBulkOutcomeBtn--{outcome}"
           class:paperBulkOutcomeBtn--unavailable={info.unavailable}
@@ -481,7 +506,7 @@
           <th style="width:36px">
             <input
               type="checkbox"
-              aria-label="Selecionar todos os artigos da fase ativa"
+              aria-label="Selecionar todos os artigos"
               checked={allChecked}
               indeterminate={isIndeterminate}
               disabled={selectableIds.length === 0}
@@ -509,8 +534,6 @@
                 class="rowCheck"
                 aria-label="Selecionar artigo"
                 checked={selectedIds.has(row.paperId)}
-                disabled={!row.belongsToBulkPhase}
-                title={row.belongsToBulkPhase ? "" : "Artigo de outra fase: disponível apenas para consulta"}
                 on:change={(e) => togglePaperSelection(p.id, e.target.checked)}
               />
             </td>
@@ -674,6 +697,12 @@
 </section>
 
 <style>
+  .paperBulkExportBtn {
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: 11px;
+  }
+
   .papersSnowballBanner {
     margin-left: auto;
     display: flex;
