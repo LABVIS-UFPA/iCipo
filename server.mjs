@@ -27,7 +27,6 @@ wss.on("connection", (ws) => {
   // recebe mensagens do client (espera JSON com um atributo principal: "act")
   ws.on("message", async (msg) => {
     const text = msg.toString();
-    console.log("📩 Recebido:", text);
 
     let payload;
     try {
@@ -39,6 +38,7 @@ wss.on("connection", (ws) => {
 
     const act = payload.act;
     const requestId = payload.requestId || null;
+    console.log(`📩 Recebido: ${act || "(sem act)"} (${text.length} B)`);
     if (!act) {
       ws.send(JSON.stringify({ act: "error", requestId, status: "error", message: "Missing act attribute" }));
       return;
@@ -48,8 +48,9 @@ wss.on("connection", (ws) => {
       try {
         const response = await messageHandler[act](payload.payload);
         if (response) {
-          console.log("📤 Enviando resposta:", response);
-          ws.send(JSON.stringify({ act, requestId, status: "ok", payload: response}));
+          const out = JSON.stringify({ act, requestId, status: "ok", payload: response });
+          console.log(`📤 Enviando resposta: ${act} [${response.status || "ok"}] (${out.length} B)`);
+          ws.send(out);
         }else{ 
           ws.send(JSON.stringify({ act, requestId, status: "error", message: "No response from server" }));
         }
@@ -120,6 +121,9 @@ const messageHandler = {
   "save_paper": async (payload) => {
     return await storage.savePaper(payload.data);
   },
+  "save_papers": async (payload) => {
+    return await storage.savePapers(payload?.papers || []);
+  },
   "load_paper": async (payload) => {
     return await storage.loadPaper(payload.paperId);
   },
@@ -137,8 +141,8 @@ const messageHandler = {
   "storage_set": async (payload) => {
     return await storage.set(payload.items);
   },
-  "get_all_highlights": async () => {
-    return await storage.getAllHighlightedLinksForActiveProject();
+  "get_all_highlights": async (payload) => {
+    return await storage.getAllHighlightedLinksForActiveProject(payload || {});
   },
   "save_phase": async (payload) => {
     console.log("🧭 save_phase recebido:", payload);

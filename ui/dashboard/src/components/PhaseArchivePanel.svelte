@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import {
@@ -51,31 +52,74 @@
   $: categories = Array.isArray($projectStore?.categories) ? $projectStore.categories : [];
 
   $: phaseCategoryLabels = Array.isArray(activePhaseObj.categories) ? activePhaseObj.categories : [];
+  $: categoryByKeyMap = (() => {
+    const map = new Map();
+    for (const cat of categories) {
+      const l = String(cat?.label || '').trim().toLowerCase();
+      const t = String(cat?.title || '').trim().toLowerCase();
+      if (l) map.set(l, cat);
+      if (t && !map.has(t)) map.set(t, cat);
+    }
+    return map;
+  })();
+  $: categoryByOutcomeMap = (() => {
+    const map = new Map();
+    for (const cat of categories) {
+      const m = normalizeCategoryMetricType(cat?.metricType, inferMetricTypeFromCategory(cat));
+      if (!map.has(m)) map.set(m, cat);
+    }
+    return map;
+  })();
   $: phaseCategories = phaseCategoryLabels
-    .map((clabel) => categories.find((c) => c.label === clabel))
+    .map((clabel) => categoryByKeyMap.get(String(clabel || '').trim().toLowerCase()))
     .filter(Boolean);
 
-  $: inheritedCount = records.filter(r => r.inherited).length;
-  $: pendingCount = records.filter(r => !r.inherited && normalizeMetricType(r.outcome, 'pending') === 'pending').length;
-  $: selectedCount = records.filter(r => !r.inherited && normalizeMetricType(r.outcome, 'pending') === 'included').length;
-  $: removedCount = records.filter(r => !r.inherited && (normalizeMetricType(r.outcome, 'pending') === 'excluded' || r.outcome === 'duplicate')).length;
+  $: statusCounts = (() => {
+    let inherited = 0;
+    let pending = 0;
+    let selected = 0;
+    let removed = 0;
+    for (const r of records) {
+      if (r.inherited) {
+        inherited += 1;
+        continue;
+      }
+      const m = normalizeMetricType(r.outcome, 'pending');
+      if (m === 'pending') pending += 1;
+      else if (m === 'included') selected += 1;
+      else if (m === 'excluded' || r.outcome === 'duplicate') removed += 1;
+    }
+    return { inherited, pending, selected, removed };
+  })();
+  $: inheritedCount = statusCounts.inherited;
+  $: pendingCount = statusCounts.pending;
+  $: selectedCount = statusCounts.selected;
+  $: removedCount = statusCounts.removed;
 
-  // Filtros locais sincronizados com os stores
+  // Filtros locais (inicializados a partir dos stores, com debounce na busca)
+  const ARCHIVE_PAGE_SIZE_OPTIONS = [20, 40, 80, 150];
   let activeFilter = $paperMetricFilterStore || 'all'; // 'all' | 'inherited' | 'pending' | 'included' | 'excluded'
-  let searchQuery = $paperSearchQueryStore || '';
-  let selectedCategoryFilter = $paperCategoryFilterStore || 'all';
+  let searchInput = '';
+  let searchQuery = '';
+  let searchDebounceTimer = null;
+  let selectedCategoryFilter = 'all';
+  let pageSize = 40;
+  let currentPage = 1;
+  let lastFilterSig = '';
+  let archiveScrollEl = null;
   $: viewMode = $phaseArticlesViewModeStore || 'cards'; // 'cards' | 'table' persistido
   let copiedId = null;
 
-  // Mantém sincronização caso um filtro externo mude
+  onDestroy(() => {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  });
+
+  // Mantém sincronização quando um clique externo em métrica do PhaseCard muda o filtro
   $: if ($paperMetricFilterStore && $paperMetricFilterStore !== activeFilter) {
     activeFilter = $paperMetricFilterStore;
-  }
-  $: if ($paperCategoryFilterStore && $paperCategoryFilterStore !== selectedCategoryFilter) {
-    selectedCategoryFilter = $paperCategoryFilterStore;
-  }
-  $: if ($paperSearchQueryStore !== undefined && $paperSearchQueryStore !== searchQuery) {
-    searchQuery = $paperSearchQueryStore;
   }
 
   function handleFilterPillClick(filt) {
@@ -85,26 +129,36 @@
 
   function handleCategoryFilterChange(e) {
     selectedCategoryFilter = e.target.value;
-    paperCategoryFilterStore.set(selectedCategoryFilter);
   }
 
   function handleSearchInput(e) {
-    searchQuery = e.target.value;
-    paperSearchQueryStore.set(searchQuery);
+    searchInput = e.target.value;
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      searchQuery = searchInput;
+    }, 150);
   }
 
   function handleClearSearch() {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    searchInput = '';
     searchQuery = '';
-    paperSearchQueryStore.set('');
   }
 
   function handleResetFilters() {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    searchInput = '';
     searchQuery = '';
     activeFilter = 'all';
     selectedCategoryFilter = 'all';
-    paperSearchQueryStore.set('');
     paperMetricFilterStore.set('all');
-    paperCategoryFilterStore.set('all');
   }
 
   function handleToggleTag(paperId, currentPaper, tag) {
@@ -162,6 +216,36 @@
 
 
 
+  // Paginação para manter o DOM leve com 100+ artigos
+  $: {
+    const sig = `${activePhaseObj?.label}|${activeFilter}|${selectedCategoryFilter}|${searchQuery}|${pageSize}|${viewMode}`;
+    if (sig !== lastFilterSig) {
+      lastFilterSig = sig;
+      currentPage = 1;
+    }
+  }
+  $: totalPages = Math.max(1, Math.ceil(filteredRecords.length / pageSize));
+  $: if (currentPage > totalPages) currentPage = totalPages;
+  $: pageStart = (currentPage - 1) * pageSize;
+  $: pageEnd = Math.min(filteredRecords.length, pageStart + pageSize);
+  $: paginatedRecords = filteredRecords.slice(pageStart, pageEnd);
+
+  function goToArchivePage(nextPage) {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === currentPage) return;
+    currentPage = clamped;
+    if (archiveScrollEl) archiveScrollEl.scrollTop = 0;
+  }
+
+  function handleArchivePageSizeChange(e) {
+    const nextSize = Number(e.target.value);
+    if (Number.isFinite(nextSize) && nextSize > 0) {
+      pageSize = nextSize;
+      currentPage = 1;
+      if (archiveScrollEl) archiveScrollEl.scrollTop = 0;
+    }
+  }
+
   // Ações Diretas em Artigo Único (Incluir, Excluir, Pendente, Remover Marcado)
   function handleSinglePaperOutcome(paper, outcome) {
     if (isCompleted) {
@@ -209,18 +293,10 @@
 
   function getCategoryInfo(record) {
     const categoryLabel = String(record?.categoryLabel || '').trim().toLowerCase();
-    let matched = null;
-    if (categoryLabel) {
-      matched = categories.find(cat => {
-        const l = String(cat?.label || '').trim().toLowerCase();
-        const t = String(cat?.title || '').trim().toLowerCase();
-        return l === categoryLabel || t === categoryLabel;
-      });
-    }
+    let matched = categoryLabel ? (categoryByKeyMap.get(categoryLabel) || null) : null;
     if (!matched) {
       const normOutcome = normalizeMetricType(record?.outcome, 'pending');
-      matched = categories.find(cat => normalizeCategoryMetricType(cat?.metricType, inferMetricTypeFromCategory(cat)) === normOutcome)
-        || categories[0];
+      matched = categoryByOutcomeMap.get(normOutcome) || categories[0];
     }
     return {
       color: normalizeHexColor(matched?.color, '#2eae6c'),
@@ -234,7 +310,8 @@
       ? record.classification
       : null;
     if (!classification || normalizeMetricType(classification.outcome, 'pending') !== 'excluded') return null;
-    const category = categories.find(cat => cat.label === (classification.categoryLabel || record.categoryLabel)) || null;
+    const labelKey = String(classification.categoryLabel || record.categoryLabel || '').trim().toLowerCase();
+    const category = labelKey ? (categoryByKeyMap.get(labelKey) || null) : null;
     return getCriterionForClassification({ ...classification, outcome: 'excluded' }, category);
   }
 
@@ -274,7 +351,7 @@
   class="sideOverlay open phaseArchiveOverlay"
   on:click={handleClose}
   aria-hidden="true"
-  transition:fade={{ duration: 320 }}
+  transition:fade={{ duration: 180 }}
 ></div>
 
 <div
@@ -282,7 +359,7 @@
   role="dialog"
   aria-modal="true"
   aria-labelledby="phaseArchiveMainTitle"
-  transition:fly={{ x: 1200, duration: 400, opacity: 1, easing: cubicOut }}
+  transition:fly={{ x: 420, duration: 220, opacity: 1, easing: cubicOut }}
 >
   <!-- Cabeçalho da Gaveta com Etapa, Status e Fechar -->
   <div class="phaseArchiveHeader">
@@ -448,10 +525,10 @@
           class="phaseArchiveSearchInput"
           placeholder="Buscar..."
           aria-label="Buscar artigos"
-          value={searchQuery}
+          value={searchInput}
           on:input={handleSearchInput}
         />
-        {#if searchQuery}
+        {#if searchInput}
           <button
             type="button"
             class="phaseArchiveClearBtn"
@@ -511,8 +588,12 @@
 
     <div class="phaseArchiveMetaRow">
       <span class="phaseArchiveMetaCount">
-        Exibindo <strong>{filteredRecords.length}</strong> de {records.length} artigos
-        {#if searchQuery || activeFilter !== 'all' || selectedCategoryFilter !== 'all'}
+        {#if filteredRecords.length > pageSize}
+          Exibindo <strong>{pageStart + 1}–{pageEnd}</strong> de <strong>{filteredRecords.length}</strong> ({records.length} na fase)
+        {:else}
+          Exibindo <strong>{filteredRecords.length}</strong> de {records.length} artigos
+        {/if}
+        {#if searchInput || activeFilter !== 'all' || selectedCategoryFilter !== 'all'}
           · <button type="button" class="phaseArchiveResetLink" on:click={handleResetFilters}>Limpar filtros</button>
         {/if}
       </span>
@@ -531,7 +612,7 @@
   {/if}
 
   <!-- Lista de Artigos: Modo Cartões ou Modo Tabela -->
-  <div class="phaseArchiveContentWrap u-scroll-y">
+  <div class="phaseArchiveContentWrap u-scroll-y" bind:this={archiveScrollEl}>
     {#if records.length === 0}
       <div class="phaseArchiveEmpty">
         <div style="font-size:32px;margin-bottom:8px">📭</div>
@@ -571,7 +652,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each filteredRecords as record (record.key)}
+            {#each paginatedRecords as record (record.key)}
               {@const catInfo = getCategoryInfo(record)}
               {@const outcomeInfo = getOutcomeInfo(record)}
               {@const reviewInfo = getReviewInfo(record)}
@@ -732,7 +813,7 @@
     {:else}
       <!-- MODO CARTÕES DETALHADOS -->
       <div class="phaseArchiveArticleList">
-        {#each filteredRecords as record (record.key)}
+        {#each paginatedRecords as record (record.key)}
           {@const catInfo = getCategoryInfo(record)}
           {@const outcomeInfo = getOutcomeInfo(record)}
           {@const reviewInfo = getReviewInfo(record)}
@@ -956,5 +1037,83 @@
         {/each}
       </div>
     {/if}
+
+    {#if filteredRecords.length > 20}
+      <div class="phaseArchivePaginationBar" aria-label="Paginação dos artigos da fase">
+        <span class="phaseArchivePaginationInfo">
+          Página <strong>{currentPage}</strong> de <strong>{totalPages}</strong>
+        </span>
+
+        <div class="phaseArchivePaginationControls">
+          <label class="phaseArchivePageSizeLabel">
+            <span>Por página:</span>
+            <select
+              class="phaseArchiveCategorySelect phaseArchivePageSizeSelect"
+              aria-label="Artigos por página na fase"
+              value={pageSize}
+              on:change={handleArchivePageSizeChange}
+            >
+              {#each ARCHIVE_PAGE_SIZE_OPTIONS as opt (opt)}
+                <option value={opt}>{opt}</option>
+              {/each}
+            </select>
+          </label>
+
+          <button
+            type="button"
+            class="btn small"
+            disabled={currentPage <= 1}
+            on:click={() => goToArchivePage(currentPage - 1)}
+          >
+            ← Anterior
+          </button>
+
+          <button
+            type="button"
+            class="btn small"
+            disabled={currentPage >= totalPages}
+            on:click={() => goToArchivePage(currentPage + 1)}
+          >
+            Próxima →
+          </button>
+        </div>
+      </div>
+    {/if}
   </div>
 </div>
+
+<style>
+  .phaseArchivePaginationBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    margin-top: 12px;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    background: #f8fafc;
+    font-size: 12px;
+    color: #475569;
+  }
+
+  .phaseArchivePaginationControls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .phaseArchivePageSizeLabel {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .phaseArchivePageSizeSelect {
+    min-width: 64px;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+</style>

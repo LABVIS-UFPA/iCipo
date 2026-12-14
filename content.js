@@ -1,12 +1,32 @@
 // Os highlights são obtidos exclusivamente pelo background, que consulta o servidor via WebSocket.
 // Não há persistência nem leitura de artigos/highlights em chrome.storage.local.
 let currentHighlights = {};
+let normalizedHighlightMap = new Map();
+let rawHighlightMap = new Map();
 let currentHighlightedArticles = [];
 let normalizedArticlesList = [];
+let articlesByDoi = new Map();
+let articlesByExactTitle = new Map();
 let highlightsEnabled = true;
 let refreshPromise = null;
 let mutationTimer = null;
 let highlightsWatcherStarted = false;
+let highlightObserver = null;
+let isPainting = false;
+
+const REMOVABLE_HIGHLIGHT_PARAMS = new Set([
+  'casa_token',
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'gclid',
+  'fbclid'
+]);
+
+const normalizedHighlightUrlCache = new Map();
+const MAX_HIGHLIGHT_URL_CACHE = 4000;
 
 /**
  * Mantém a mesma regra de identidade usada pelo servidor para que uma URL
@@ -17,50 +37,51 @@ function normalizeHighlightUrl(value) {
   const raw = String(value || '').trim();
   if (!raw) return '';
 
+  const cached = normalizedHighlightUrlCache.get(raw);
+  if (cached !== undefined) return cached;
+
+  let result;
   try {
     const url = new URL(raw, window.location.href);
     url.hash = '';
     url.hostname = url.hostname.toLowerCase();
 
-    const removableParams = new Set([
-      'casa_token',
-      'utm_source',
-      'utm_medium',
-      'utm_campaign',
-      'utm_term',
-      'utm_content',
-      'gclid',
-      'fbclid'
-    ]);
-
-    for (const key of [...url.searchParams.keys()]) {
-      if (removableParams.has(key.toLowerCase())) {
-        url.searchParams.delete(key);
+    if (url.search) {
+      for (const key of [...url.searchParams.keys()]) {
+        if (REMOVABLE_HIGHLIGHT_PARAMS.has(key.toLowerCase())) {
+          url.searchParams.delete(key);
+        }
       }
-    }
 
-    const sortedParams = [...url.searchParams.entries()]
-      .sort(([keyA, valueA], [keyB, valueB]) => {
-        const keyComparison = keyA.localeCompare(keyB);
-        return keyComparison || valueA.localeCompare(valueB);
-      });
-    url.search = '';
-    for (const [key, itemValue] of sortedParams) {
-      url.searchParams.append(key, itemValue);
+      const sortedParams = [...url.searchParams.entries()]
+        .sort(([keyA, valueA], [keyB, valueB]) => {
+          const keyComparison = keyA.localeCompare(keyB);
+          return keyComparison || valueA.localeCompare(valueB);
+        });
+      url.search = '';
+      for (const [key, itemValue] of sortedParams) {
+        url.searchParams.append(key, itemValue);
+      }
     }
 
     if (url.pathname.length > 1) {
       url.pathname = url.pathname.replace(/\/+$/g, '');
     }
 
-    return url.toString();
+    result = url.toString();
   } catch {
-    return raw
+    result = raw
       .replace(/([?&])casa_token=[^&#]*/gi, '$1')
       .replace(/[?&]+$/g, '')
       .replace(/#.*$/g, '')
       .replace(/\/+$/g, '');
   }
+
+  if (normalizedHighlightUrlCache.size >= MAX_HIGHLIGHT_URL_CACHE) {
+    normalizedHighlightUrlCache.clear();
+  }
+  normalizedHighlightUrlCache.set(raw, result);
+  return result;
 }
 
 function linkMatchesStoredUrl(anchorHref, storedUrl) {
@@ -105,9 +126,30 @@ function normalizeTitleText(text) {
     .trim();
 }
 
+function setCurrentHighlights(highlights) {
+  currentHighlights = highlights && typeof highlights === 'object' ? highlights : {};
+  normalizedHighlightMap = new Map();
+  rawHighlightMap = new Map();
+
+  for (const [linkUrl, highlightData] of Object.entries(currentHighlights)) {
+    const color = typeof highlightData === 'object' && highlightData ? highlightData.color : highlightData;
+    const categoryName = typeof highlightData === 'object' && highlightData ? (highlightData.categoryName || '') : '';
+    if (!color) continue;
+
+    const entry = { color, categoryName, rawUrl: linkUrl };
+    rawHighlightMap.set(linkUrl, entry);
+    const normalized = normalizeHighlightUrl(linkUrl);
+    if (normalized) {
+      normalizedHighlightMap.set(normalized, entry);
+    }
+  }
+}
+
 function setHighlightedArticles(articles) {
   currentHighlightedArticles = Array.isArray(articles) ? articles : [];
   normalizedArticlesList = [];
+  articlesByDoi = new Map();
+  articlesByExactTitle = new Map();
 
   for (const item of currentHighlightedArticles) {
     const rawTitle = item?.title ? String(item.title).trim() : '';
@@ -116,7 +158,7 @@ function setHighlightedArticles(articles) {
     const cleanDoi = rawDoi.replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^[./]+|[./]+$/g, '');
 
     if (normTitle || cleanDoi) {
-      normalizedArticlesList.push({
+      const normalizedItem = {
         id: item.id,
         rawTitle,
         normTitle,
@@ -125,12 +167,15 @@ function setHighlightedArticles(articles) {
         color: item.color || '#4CAF50',
         categoryLabel: item.categoryLabel || 'Salvo',
         outcome: item.outcome || 'pending'
-      });
+      };
+      normalizedArticlesList.push(normalizedItem);
+      if (cleanDoi && !articlesByDoi.has(cleanDoi)) {
+        articlesByDoi.set(cleanDoi, normalizedItem);
+      }
+      if (normTitle && normTitle.length >= 12 && !articlesByExactTitle.has(normTitle)) {
+        articlesByExactTitle.set(normTitle, normalizedItem);
+      }
     }
-  }
-
-  if (normalizedArticlesList.length > 0) {
-    console.log(`iCipó: ${normalizedArticlesList.length} artigo(s) carregado(s) para destaque genérico.`);
   }
 }
 
@@ -157,14 +202,8 @@ function applyTitleHighlight(el, item) {
   target.style.setProperty('box-shadow', `0 0 0 2px ${item.color}40`, 'important');
   target.style.setProperty('border-radius', '4px', 'important');
 
-  try {
-    if (window.getComputedStyle(target).display === 'inline') {
-      target.style.setProperty('display', 'inline-block', 'important');
-    }
-  } catch (_) {
-    if (target.tagName && target.tagName.toLowerCase() === 'span') {
-      target.style.setProperty('display', 'inline-block', 'important');
-    }
+  if (target.tagName && target.tagName.toLowerCase() === 'span') {
+    target.style.setProperty('display', 'inline-block', 'important');
   }
 
   if (!target.querySelector('.ic-title-badge')) {
@@ -191,18 +230,18 @@ function applyTitleHighlight(el, item) {
   }
 }
 
-function paintHighlights() {
-  // 1. Limpa estilos e badges de links legados por URL
+function clearPaintedHighlights() {
   document.querySelectorAll('.ic-category-badge[data-icipo-badge="true"]').forEach((el) => el.remove());
   document.querySelectorAll('a.ic-highlighted-link').forEach((link) => {
     link.style.backgroundColor = '';
     link.classList.remove('ic-highlighted-link');
   });
 
-  // 2. Limpa estilos genéricos por título e DOI
   document.querySelectorAll('.ic-generic-title-highlight').forEach((el) => {
     el.style.outline = '';
+    el.style.outlineOffset = '';
     el.style.backgroundColor = '';
+    el.style.boxShadow = '';
     el.style.borderRadius = '';
     el.style.display = '';
     el.removeAttribute('data-icipo-article-id');
@@ -210,104 +249,160 @@ function paintHighlights() {
     const badge = el.querySelector('.ic-title-badge');
     if (badge) badge.remove();
   });
+}
 
-  if (!highlightsEnabled) {
-    return;
+function findHighlightForHref(href) {
+  if (!href) return null;
+  const direct = rawHighlightMap.get(href);
+  if (direct) return direct;
+
+  const normalized = normalizeHighlightUrl(href);
+  if (normalized) {
+    const byNorm = normalizedHighlightMap.get(normalized);
+    if (byNorm) return byNorm;
   }
 
-  // 3. Aplica destaque por URL (Google Acadêmico e links diretos)
-  if (currentHighlights && Object.keys(currentHighlights).length > 0) {
-    for (const [linkUrl, highlightData] of Object.entries(currentHighlights)) {
-      // O valor pode ser só a cor (formato antigo) ou { color, categoryName }.
-      const color = typeof highlightData === 'object' && highlightData ? highlightData.color : highlightData;
-      const categoryName = typeof highlightData === 'object' && highlightData ? (highlightData.categoryName || '') : '';
-      if (!color) continue;
+  // Fallback para prefixo sem query/hash (ex.: URL armazenada sem ?param)
+  const baseHref = href.split(/[?&#]/)[0];
+  if (baseHref && baseHref !== href) {
+    const byBase = rawHighlightMap.get(baseHref) || normalizedHighlightMap.get(normalizeHighlightUrl(baseHref));
+    if (byBase) return byBase;
+  }
+  return null;
+}
 
-      document.querySelectorAll('a[href]').forEach((link) => {
-        if (linkMatchesStoredUrl(link.href, linkUrl)) {
-          link.classList.add('ic-highlighted-link');
-          link.style.backgroundColor = color;
-          if (categoryName) {
-            const badge = document.createElement('span');
-            badge.className = 'ic-category-badge';
-            badge.setAttribute('data-icipo-badge', 'true');
-            badge.textContent = categoryName;
-            badge.style.display = 'inline-block';
-            badge.style.marginLeft = '6px';
-            badge.style.padding = '1px 6px';
-            badge.style.fontSize = '11px';
-            badge.style.fontWeight = '600';
-            badge.style.lineHeight = '14px';
-            badge.style.borderRadius = '10px';
-            badge.style.backgroundColor = color;
-            badge.style.color = getBadgeContrast(color);
-            badge.style.verticalAlign = 'middle';
-            badge.style.boxShadow = '0 1px 2px rgba(0,0,0,0.15)';
-            badge.style.pointerEvents = 'none';
-            badge.style.userSelect = 'none';
-            link.insertAdjacentElement('afterend', badge);
-          }
-        }
-      });
+function paintHighlights({ reset = false } = {}) {
+  if (isPainting) return;
+  isPainting = true;
+
+  // Pausa o MutationObserver durante alterações do próprio iCipó para evitar loop infinito
+  if (highlightObserver) {
+    highlightObserver.disconnect();
+  }
+
+  try {
+    if (reset || !highlightsEnabled) {
+      clearPaintedHighlights();
     }
-  }
 
-  // 4. Aplica destaque genérico por DOI e por Título (ACM, IEEE, Scopus, Springer, etc.)
-  if (!normalizedArticlesList || normalizedArticlesList.length === 0) {
-    return;
-  }
-
-  // 4.1 Casamento universal por DOI
-  const articlesWithDoi = normalizedArticlesList.filter(a => a.doi);
-  if (articlesWithDoi.length > 0) {
-    document.querySelectorAll('a[href]').forEach((a) => {
-      const href = (a.href || '').toLowerCase();
-      for (const item of articlesWithDoi) {
-        if (href.includes(item.doi)) {
-          applyTitleHighlight(a, item);
-        }
-      }
-    });
-  }
-
-  // 4.2 Casamento universal por Título em elementos candidatos (incluindo span para Scopus)
-  const titleCandidates = document.querySelectorAll('h1, h2, h3, h4, [role="heading"], a, span, p, strong');
-  titleCandidates.forEach((el) => {
-    if (
-      el.classList.contains('ic-generic-title-highlight') ||
-      el.closest('.ic-generic-title-highlight') ||
-      el.classList.contains('ic-highlighted-link')
-    ) {
+    if (!highlightsEnabled) {
       return;
     }
 
-    const rawText = el.textContent || '';
-    const textLen = rawText.trim().length;
-    if (textLen < 15 || textLen > 500) return;
+    const hasUrlHighlights = normalizedHighlightMap.size > 0;
+    const hasDoiHighlights = articlesByDoi.size > 0;
 
-    const normElText = normalizeTitleText(rawText);
-    if (normElText.length < 15) return;
+    // 1. Aplica destaque por URL e por DOI em uma única varredura O(L) de âncoras
+    if (hasUrlHighlights || hasDoiHighlights) {
+      const anchors = document.querySelectorAll('a[href]');
+      for (const link of anchors) {
+        const href = link.href;
+        if (!href) continue;
 
-    for (const item of normalizedArticlesList) {
-      if (!item.normTitle || item.normTitle.length < 12) continue;
+        if (hasUrlHighlights && !link.classList.contains('ic-highlighted-link')) {
+          const match = findHighlightForHref(href);
+          if (match) {
+            link.classList.add('ic-highlighted-link');
+            link.style.backgroundColor = match.color;
+            if (match.categoryName) {
+              const nextEl = link.nextElementSibling;
+              if (!nextEl || !nextEl.classList?.contains('ic-category-badge')) {
+                const badge = document.createElement('span');
+                badge.className = 'ic-category-badge';
+                badge.setAttribute('data-icipo-badge', 'true');
+                badge.textContent = match.categoryName;
+                badge.style.display = 'inline-block';
+                badge.style.marginLeft = '6px';
+                badge.style.padding = '1px 6px';
+                badge.style.fontSize = '11px';
+                badge.style.fontWeight = '600';
+                badge.style.lineHeight = '14px';
+                badge.style.borderRadius = '10px';
+                badge.style.backgroundColor = match.color;
+                badge.style.color = getBadgeContrast(match.color);
+                badge.style.verticalAlign = 'middle';
+                badge.style.boxShadow = '0 1px 2px rgba(0,0,0,0.15)';
+                badge.style.pointerEvents = 'none';
+                badge.style.userSelect = 'none';
+                link.insertAdjacentElement('afterend', badge);
+              }
+            }
+          }
+        }
 
-      let matched = false;
-      if (normElText === item.normTitle) {
-        matched = true;
-      } else if (normElText.length >= 25 && normElText.includes(item.normTitle)) {
-        matched = true;
-      } else if (item.normTitle.length >= 25 && item.normTitle.includes(normElText)) {
-        if ((normElText.length / item.normTitle.length) >= 0.70) {
-          matched = true;
+        if (hasDoiHighlights && !link.classList.contains('ic-generic-title-highlight')) {
+          const doi = extractDoiFromUrl(href);
+          if (doi) {
+            const doiItem = articlesByDoi.get(doi.toLowerCase());
+            if (doiItem) {
+              applyTitleHighlight(link, doiItem);
+            }
+          }
         }
       }
+    }
 
-      if (matched) {
-        applyTitleHighlight(el, item);
-        break;
+    // 2. Casamento genérico por Título (ACM, IEEE, Scopus, Springer, etc.)
+    if (normalizedArticlesList.length === 0) {
+      return;
+    }
+
+    const titleCandidates = document.querySelectorAll('h1, h2, h3, h4, [role="heading"], a, span, p, strong');
+    for (const el of titleCandidates) {
+      if (
+        el.classList.contains('ic-generic-title-highlight') ||
+        el.classList.contains('ic-highlighted-link') ||
+        el.classList.contains('ic-category-badge') ||
+        el.classList.contains('ic-title-badge') ||
+        el.children.length > 4 ||
+        el.closest('.ic-generic-title-highlight')
+      ) {
+        continue;
+      }
+
+      const rawText = el.textContent || '';
+      const textLen = rawText.trim().length;
+      if (textLen < 15 || textLen > 420) continue;
+
+      const normElText = normalizeTitleText(rawText);
+      const normLen = normElText.length;
+      if (normLen < 15) continue;
+
+      // Fast-path O(1): título exato
+      const exactMatch = articlesByExactTitle.get(normElText);
+      if (exactMatch) {
+        applyTitleHighlight(el, exactMatch);
+        continue;
+      }
+
+      // Fallback parcial otimizado com pré-filtro por comprimento
+      if (normLen < 20) continue;
+      for (const item of normalizedArticlesList) {
+        const titleLen = item.normTitle.length;
+        if (titleLen < 12) continue;
+
+        let matched = false;
+        if (normLen >= 25 && normLen >= titleLen && normElText.includes(item.normTitle)) {
+          matched = true;
+        } else if (titleLen >= 25 && titleLen > normLen && (normLen / titleLen) >= 0.70 && item.normTitle.includes(normElText)) {
+          matched = true;
+        }
+
+        if (matched) {
+          applyTitleHighlight(el, item);
+          break;
+        }
       }
     }
-  });
+  } finally {
+    isPainting = false;
+    if (highlightObserver && (document.body || document.documentElement)) {
+      highlightObserver.observe(document.body || document.documentElement, {
+        childList: true,
+        subtree: true
+      });
+    }
+  }
 }
 
 async function refreshHighlightsFromWs() {
@@ -322,12 +417,10 @@ async function refreshHighlightsFromWs() {
           return;
         }
 
-        currentHighlights = response?.highlightedLinks && typeof response.highlightedLinks === 'object'
-          ? response.highlightedLinks
-          : {};
+        setCurrentHighlights(response?.highlightedLinks);
         setHighlightedArticles(response?.highlightedArticles || []);
         highlightsEnabled = response?.active !== false;
-        paintHighlights();
+        paintHighlights({ reset: true });
       } finally {
         refreshPromise = null;
         resolve();
@@ -338,17 +431,36 @@ async function refreshHighlightsFromWs() {
   return refreshPromise;
 }
 
+function isOwnBadgeNode(node) {
+  if (!node || node.nodeType !== 1) return false;
+  return node.classList?.contains('ic-category-badge') || node.classList?.contains('ic-title-badge');
+}
 
 function watchForChanges() {
   if (highlightsWatcherStarted || typeof MutationObserver === 'undefined') return;
   highlightsWatcherStarted = true;
 
-  const observer = new MutationObserver(() => {
+  highlightObserver = new MutationObserver((mutations) => {
+    if (isPainting || !highlightsEnabled) return;
+    if (normalizedHighlightMap.size === 0 && normalizedArticlesList.length === 0) return;
+
+    let hasRelevantAddition = false;
+    for (const m of mutations) {
+      for (const node of m.addedNodes) {
+        if (node.nodeType === 1 && !isOwnBadgeNode(node)) {
+          hasRelevantAddition = true;
+          break;
+        }
+      }
+      if (hasRelevantAddition) break;
+    }
+    if (!hasRelevantAddition) return;
+
     clearTimeout(mutationTimer);
-    mutationTimer = setTimeout(paintHighlights, 120);
+    mutationTimer = setTimeout(() => paintHighlights({ reset: false }), 250);
   });
 
-  observer.observe(document.documentElement || document.body, {
+  highlightObserver.observe(document.body || document.documentElement, {
     childList: true,
     subtree: true
   });

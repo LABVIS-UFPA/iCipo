@@ -31,6 +31,33 @@ class NodeFsStrategy {
     this.baseDir = null;
     this.activeProjectID = null;
     this.activeProjectData = null;
+    this.projectPapersCache = new Map();
+  }
+
+  invalidateProjectPapersCache(projectID = null) {
+    if (!projectID) {
+      this.projectPapersCache.clear();
+      return;
+    }
+    this.projectPapersCache.delete(projectID);
+  }
+
+  setCachedPaperEntry(projectID, paper) {
+    if (!projectID || !paper || typeof paper !== 'object') return;
+    const cache = this.projectPapersCache.get(projectID);
+    if (!cache) return;
+    const paperId = paper.id ?? '';
+    if (!paperId && paperId !== 0) return;
+    const filename = `${paperId}.json`;
+    const relPath = this.path.join(projectID, 'papers', filename);
+    cache.set(filename, { filename, relPath, paper: { ...paper, id: paperId } });
+  }
+
+  removeCachedPaperEntry(projectID, paperId) {
+    if (!projectID) return;
+    const cache = this.projectPapersCache.get(projectID);
+    if (!cache) return;
+    cache.delete(`${paperId}.json`);
   }
 
   async init(baseDir) {
@@ -201,20 +228,26 @@ class NodeFsStrategy {
     return '';
   }
 
-  readProjectPaperEntries(projectID) {
-    const papersDir = this.path.join(this.baseDir, projectID, 'papers');
-    if (!this.fs.existsSync(papersDir)) return [];
-
-    const entries = [];
-    for (const filename of this.fs.readdirSync(papersDir)) {
-      if (!filename.endsWith('.json')) continue;
-      const relPath = this.path.join(projectID, 'papers', filename);
-      const paper = this.readJson(relPath);
-      if (!paper || typeof paper !== 'object') continue;
-      if (!paper.id && paper.id !== 0) paper.id = filename.replace(/\.json$/i, '');
-      entries.push({ filename, relPath, paper });
+  readProjectPaperEntries(projectID, { refresh = false } = {}) {
+    if (!projectID) return [];
+    if (!refresh && this.projectPapersCache.has(projectID)) {
+      return [...this.projectPapersCache.get(projectID).values()];
     }
-    return entries;
+
+    const papersDir = this.path.join(this.baseDir, projectID, 'papers');
+    const cache = new Map();
+    if (this.fs.existsSync(papersDir)) {
+      for (const filename of this.fs.readdirSync(papersDir)) {
+        if (!filename.endsWith('.json')) continue;
+        const relPath = this.path.join(projectID, 'papers', filename);
+        const paper = this.readJson(relPath);
+        if (!paper || typeof paper !== 'object') continue;
+        if (!paper.id && paper.id !== 0) paper.id = filename.replace(/\.json$/i, '');
+        cache.set(filename, { filename, relPath, paper });
+      }
+    }
+    this.projectPapersCache.set(projectID, cache);
+    return [...cache.values()];
   }
 
   getPaperClassificationForPhase(paper, phaseLabel) {
@@ -353,7 +386,7 @@ class NodeFsStrategy {
     };
   }
 
-  syncPhasePaperBuckets(projectID, project, { persist = false } = {}) {
+  syncPhasePaperBuckets(projectID, project, { persist = false, migrateLegacyScoped = true } = {}) {
     if (!project || !Array.isArray(project.phases)) return project;
 
     const paperEntries = this.readProjectPaperEntries(projectID);
@@ -440,24 +473,26 @@ class NodeFsStrategy {
         ...inherited,
       ]);
 
-      const scopedPath = this.getPhaseScopedStoragePath(projectID, phase.label);
-      const scopedStorage = scopedPath ? (this.readJson(scopedPath) || {}) : {};
-      if (Array.isArray(scopedStorage.svat_papers)) {
-        let scopedChanged = false;
-        scopedStorage.svat_papers = scopedStorage.svat_papers.map(scopedPaper => {
-          const migrated = this.normalizeLegacyCarriedPaper(project, phase, scopedPaper);
-          if (migrated.changed) scopedChanged = true;
-          return migrated.paper;
-        });
-        if (scopedChanged) {
-          const nextHighlights = { ...(scopedStorage.highlightedLinks || {}) };
-          for (const scopedPaper of scopedStorage.svat_papers) {
-            if (scopedPaper?.url && scopedPaper?.highlightedColor) {
-              nextHighlights[scopedPaper.url] = scopedPaper.highlightedColor;
+      if (migrateLegacyScoped) {
+        const scopedPath = this.getPhaseScopedStoragePath(projectID, phase.label);
+        const scopedStorage = scopedPath ? (this.readJson(scopedPath) || {}) : {};
+        if (Array.isArray(scopedStorage.svat_papers)) {
+          let scopedChanged = false;
+          scopedStorage.svat_papers = scopedStorage.svat_papers.map(scopedPaper => {
+            const migrated = this.normalizeLegacyCarriedPaper(project, phase, scopedPaper);
+            if (migrated.changed) scopedChanged = true;
+            return migrated.paper;
+          });
+          if (scopedChanged) {
+            const nextHighlights = { ...(scopedStorage.highlightedLinks || {}) };
+            for (const scopedPaper of scopedStorage.svat_papers) {
+              if (scopedPaper?.url && scopedPaper?.highlightedColor) {
+                nextHighlights[scopedPaper.url] = scopedPaper.highlightedColor;
+              }
             }
+            scopedStorage.highlightedLinks = nextHighlights;
+            this.writeJson(scopedPath, scopedStorage);
           }
-          scopedStorage.highlightedLinks = nextHighlights;
-          this.writeJson(scopedPath, scopedStorage);
         }
       }
 
@@ -612,6 +647,7 @@ class NodeFsStrategy {
 
       const relPath = this.path.join(projectID, 'papers', `${paperId}.json`);
       this.writeJson(relPath, inheritedPaper);
+      this.setCachedPaperEntry(projectID, inheritedPaper);
       scopedPapers.push(inheritedPaper);
       inheritedReferences.push(String(paperId));
       if (inheritedPaper.url && targetCategory?.color) {
@@ -677,13 +713,11 @@ class NodeFsStrategy {
   }
 
   cleanupDeletedPhasePaperReferences(projectID, deletedPhaseLabel, fallbackPhaseLabel = null) {
-    const papersDir = this.path.join(this.baseDir, projectID, 'papers');
-    if (!this.fs.existsSync(papersDir)) return;
+    const entries = this.readProjectPaperEntries(projectID);
+    if (!entries.length) return;
 
-    for (const filename of this.fs.readdirSync(papersDir)) {
-      if (!filename.endsWith('.json')) continue;
-      const relPath = this.path.join(projectID, 'papers', filename);
-      const paper = this.readJson(relPath);
+    for (const entry of entries) {
+      const { relPath, paper } = entry;
       if (!paper || typeof paper !== 'object') continue;
 
       let changed = false;
@@ -744,7 +778,10 @@ class NodeFsStrategy {
         changed = true;
       }
 
-      if (changed) this.writeJson(relPath, paper);
+      if (changed) {
+        this.writeJson(relPath, paper);
+        this.setCachedPaperEntry(projectID, paper);
+      }
     }
   }
 
@@ -779,9 +816,9 @@ class NodeFsStrategy {
 
     // Merge: preserve existing properties, override/add with incoming projectData
     const merged = this.normalizeProjectPhaseCategoryModel({ ...existing, ...project });
-    this.syncPhasePaperBuckets(projectID, merged);
+    this.syncPhasePaperBuckets(projectID, merged, { migrateLegacyScoped: false });
 
-    console.log(`Saving project ${projectID} to disk at ${relPath}...`, merged);
+    console.log(`Saving project ${projectID} to disk at ${relPath}...`);
 
     // Write merged project data
     this.writeJson(relPath, merged);
@@ -843,6 +880,7 @@ class NodeFsStrategy {
     const relPath = this.path.join(projectID, 'project.json');
     const rawData = this.readJson(relPath);
     if (!rawData) return { status: 'error', message: 'Projeto não encontrado.' };
+    this.invalidateProjectPapersCache(projectID);
     const data = this.normalizeProjectPhaseCategoryModel(rawData);
     this.syncPhasePaperBuckets(projectID, data);
     if (Array.isArray(data.phases)) {
@@ -873,6 +911,7 @@ class NodeFsStrategy {
 
     if (status==="ok" && this.fs.existsSync(full)) {
       this.fs.rmSync(full, { recursive: true });
+      this.invalidateProjectPapersCache(projectID);
       return { status: "ok", message: "Project deleted." };
     }
     return { status: "error", message: "Project not found." };
@@ -924,19 +963,58 @@ class NodeFsStrategy {
 
     const relPath = this.path.join(projectID, 'papers', `${paperId}.json`);
     this.writeJson(relPath, paper);
+    this.setCachedPaperEntry(projectID, paper);
 
     const projectPath = this.path.join(projectID, 'project.json');
-    const rawProject = this.readJson(projectPath);
+    const rawProject = (this.activeProjectID === projectID && this.activeProjectData)
+      ? this.activeProjectData
+      : this.readJson(projectPath);
     if (rawProject) {
       const project = this.normalizeProjectPhaseCategoryModel(rawProject);
-      this.syncPhasePaperBuckets(projectID, project, { persist: true });
+      this.syncPhasePaperBuckets(projectID, project, { persist: true, migrateLegacyScoped: false });
     }
 
     return { status: "ok", message: "Paper saved." };
   }
 
+  async savePapers(papers = []) {
+    if (!Array.isArray(papers) || papers.length === 0) {
+      return { status: 'ok', message: 'No papers to save.', data: { count: 0 } };
+    }
+
+    const projectID = this.activeProjectID || (papers[0]?.projectID || null);
+    if (!projectID) return { status: 'error', message: 'Nenhum projeto está aberto no momento.' };
+
+    let savedCount = 0;
+    for (const paper of papers) {
+      if (!paper || (!paper.id && paper.id !== 0)) continue;
+      const relPath = this.path.join(projectID, 'papers', `${paper.id}.json`);
+      this.writeJson(relPath, paper);
+      this.setCachedPaperEntry(projectID, paper);
+      savedCount += 1;
+    }
+
+    if (savedCount > 0) {
+      const projectPath = this.path.join(projectID, 'project.json');
+      const rawProject = (this.activeProjectID === projectID && this.activeProjectData)
+        ? this.activeProjectData
+        : this.readJson(projectPath);
+      if (rawProject) {
+        const project = this.normalizeProjectPhaseCategoryModel(rawProject);
+        this.syncPhasePaperBuckets(projectID, project, { persist: true, migrateLegacyScoped: false });
+      }
+    }
+
+    return { status: 'ok', message: 'Papers saved.', data: { count: savedCount } };
+  }
+
   async loadPaper(paperId) {
     if (!this.activeProjectID) return { status: 'error', message: 'Nenhum projeto está aberto no momento.' };
+    const cache = this.projectPapersCache.get(this.activeProjectID);
+    const cached = cache?.get(`${paperId}.json`);
+    if (cached?.paper) {
+      return { status: "ok", data: { ...cached.paper } };
+    }
     const relPath = this.path.join(this.activeProjectID, 'papers', `${paperId}.json`);
     const data = this.readJson(relPath);
     return { status: "ok", data };
@@ -948,10 +1026,13 @@ class NodeFsStrategy {
     const full = this.path.join(this.baseDir, projectID, 'papers', `${paperId}.json`);
     if (this.fs.existsSync(full)) {
       this.fs.unlinkSync(full);
-      const rawProject = this.readJson(this.path.join(projectID, 'project.json'));
+      this.removeCachedPaperEntry(projectID, paperId);
+      const rawProject = (this.activeProjectID === projectID && this.activeProjectData)
+        ? this.activeProjectData
+        : this.readJson(this.path.join(projectID, 'project.json'));
       if (rawProject) {
         const project = this.normalizeProjectPhaseCategoryModel(rawProject);
-        this.syncPhasePaperBuckets(projectID, project, { persist: true });
+        this.syncPhasePaperBuckets(projectID, project, { persist: true, migrateLegacyScoped: false });
       }
       return { status: "ok", message: "Paper deleted." };
     }
@@ -960,19 +1041,12 @@ class NodeFsStrategy {
 
   async listPapers() {
     if (!this.activeProjectID) return { status: 'error', message: 'Nenhum projeto está aberto no momento.' };
-    const papersDir = this.path.join(this.baseDir, this.activeProjectID, 'papers');
     try {
-      if (!this.fs.existsSync(papersDir)) {
-        return { status: "ok", data: [] };
-      }
-      const files = this.fs.readdirSync(papersDir);
-      const papers = files
-        .filter(f => f.endsWith('.json'))
-        .map(f => {
-          const id = f.replace('.json', '');
-          const data = this.readJson(this.path.join(this.activeProjectID, 'papers', f));
-          return { id, ...data };
-        });
+      const entries = this.readProjectPaperEntries(this.activeProjectID);
+      const papers = entries.map(({ filename, paper }) => ({
+        id: filename.replace(/\.json$/i, ''),
+        ...paper,
+      }));
       return { status: "ok", data: papers };
     } catch (e) {
       return { status: "error", message: e.message };
@@ -1085,6 +1159,7 @@ class NodeFsStrategy {
 
     this.activeProjectID = projectID;
     this.activeProjectData = restoredProject;
+    this.invalidateProjectPapersCache(projectID);
     return {
       status: 'ok',
       message: 'Projeto restaurado com sucesso.',
@@ -1174,13 +1249,13 @@ class NodeFsStrategy {
     return { status: "ok", message: "Data saved." };
   }
 
-  async getAllHighlightedLinksForActiveProject() {
+  async getAllHighlightedLinksForActiveProject({ includePapers = true } = {}) {
     if (!this.activeProjectID) {
       return { status: 'error', message: 'Nenhum projeto ativo.', data: {} };
     }
 
-    const rawProject = this.readJson(this.path.join(this.activeProjectID, 'project.json'))
-      || this.activeProjectData
+    const rawProject = this.activeProjectData
+      || this.readJson(this.path.join(this.activeProjectID, 'project.json'))
       || {};
     const project = this.normalizeProjectPhaseCategoryModel(rawProject);
     const phases = Array.isArray(project.phases) ? project.phases : [];
@@ -1210,19 +1285,22 @@ class NodeFsStrategy {
         ? paper.classifications
         : {};
 
-      const classifiedEntries = Object.entries(classifications)
-        .map(([phaseLabel, classification]) => ({
-          phaseLabel,
-          classification,
-        }))
-        .filter(item => item.classification && item.classification.categoryLabel)
-        .sort((first, second) => String(second.classification?.classifiedAt || '').localeCompare(String(first.classification?.classifiedAt || '')));
-
       const activePhaseClassification = activePhase?.label && classifications[activePhase.label]?.categoryLabel
         ? { phaseLabel: activePhase.label, classification: classifications[activePhase.label] }
         : null;
 
-      const latestClassification = activePhaseClassification || classifiedEntries[0];
+      let latestClassification = activePhaseClassification;
+      if (!latestClassification) {
+        const classifiedEntries = Object.entries(classifications)
+          .map(([phaseLabel, classification]) => ({
+            phaseLabel,
+            classification,
+          }))
+          .filter(item => item.classification && item.classification.categoryLabel)
+          .sort((first, second) => String(second.classification?.classifiedAt || '').localeCompare(String(first.classification?.classifiedAt || '')));
+        latestClassification = classifiedEntries[0] || null;
+      }
+
       if (!latestClassification) continue;
 
       const category = categoryMap.get(latestClassification.classification.categoryLabel)
@@ -1245,11 +1323,15 @@ class NodeFsStrategy {
 
     return {
       status: 'ok',
-      data: {
-        highlightedLinks,
-        svat_papers: allProjectPapers,
-        svat_project: project,
-      },
+      data: includePapers
+        ? {
+            highlightedLinks,
+            svat_papers: allProjectPapers,
+            svat_project: project,
+          }
+        : {
+            highlightedLinks,
+          },
     };
   }
 
@@ -1311,8 +1393,8 @@ class NodeFsStrategy {
       ? phase.tags
       : parseBooleanTags(phase.tagsRaw || phase.tags || []);
 
-    const papersDir = this.path.join(this.baseDir, projectID, 'papers');
-    if (!this.fs.existsSync(papersDir)) return;
+    const entries = this.readProjectPaperEntries(projectID);
+    if (!entries.length) return;
 
     const phasePaperIds = new Set([
       ...(Array.isArray(phase.papers?.new) ? phase.papers.new : []),
@@ -1327,10 +1409,8 @@ class NodeFsStrategy {
       ...(Array.isArray(project?.categories) ? project.categories.flatMap(c => [c?.label, c?.title]) : [])
     ].filter(Boolean).map(s => String(s).trim().toLowerCase()));
 
-    for (const filename of this.fs.readdirSync(papersDir)) {
-      if (!filename.endsWith('.json')) continue;
-      const paperPath = this.path.join(projectID, 'papers', filename);
-      const paper = this.readJson(paperPath);
+    for (const entry of entries) {
+      const { filename, relPath: paperPath, paper } = entry;
       if (!paper || typeof paper !== 'object') continue;
       const paperId = String(paper.id || filename.replace(/\.json$/i, ''));
 
@@ -1356,6 +1436,7 @@ class NodeFsStrategy {
         if (changed) {
           paper.updatedAt = new Date().toISOString();
           this.writeJson(paperPath, paper);
+          this.setCachedPaperEntry(projectID, paper);
         }
       }
     }
@@ -1578,31 +1659,29 @@ class NodeFsStrategy {
         }
       }
 
-      const papersDir = this.path.join(this.baseDir, projectID, 'papers');
-      if (this.fs.existsSync(papersDir)) {
-        for (const filename of this.fs.readdirSync(papersDir)) {
-          if (!filename.endsWith('.json')) continue;
-          const paperPath = this.path.join(projectID, 'papers', filename);
-          const paper = this.readJson(paperPath);
-          if (!paper || typeof paper !== 'object') continue;
-          let changed = false;
-          if (paper.classifications?.[phaseLabel]) {
-            paper.classifications[phase.label] = {
-              ...paper.classifications[phaseLabel],
-              phaseLabel: phase.label,
-            };
-            delete paper.classifications[phaseLabel];
-            changed = true;
-          }
-          if (paper.phaseLabel === phaseLabel) {
-            paper.phaseLabel = phase.label;
-            changed = true;
-          }
-          if (paper.iterationId === phaseLabel) {
-            paper.iterationId = phase.label;
-            changed = true;
-          }
-          if (changed) this.writeJson(paperPath, paper);
+      for (const entry of this.readProjectPaperEntries(projectID)) {
+        const { relPath: paperPath, paper } = entry;
+        if (!paper || typeof paper !== 'object') continue;
+        let changed = false;
+        if (paper.classifications?.[phaseLabel]) {
+          paper.classifications[phase.label] = {
+            ...paper.classifications[phaseLabel],
+            phaseLabel: phase.label,
+          };
+          delete paper.classifications[phaseLabel];
+          changed = true;
+        }
+        if (paper.phaseLabel === phaseLabel) {
+          paper.phaseLabel = phase.label;
+          changed = true;
+        }
+        if (paper.iterationId === phaseLabel) {
+          paper.iterationId = phase.label;
+          changed = true;
+        }
+        if (changed) {
+          this.writeJson(paperPath, paper);
+          this.setCachedPaperEntry(projectID, paper);
         }
       }
     }
@@ -1782,6 +1861,12 @@ class WebSocketStrategy {
     this.wsManager = null;
     this.BACKUP_FLAG_KEY = '__marcalink_has_backup__';
     this.requestSequence = 0;
+    this.publishedRevisionIds = new Set();
+  }
+
+  wasRevisionPublishedHere(revisionId) {
+    if (!revisionId) return false;
+    return this.publishedRevisionIds.has(String(revisionId));
   }
 
   async init() {
@@ -1879,6 +1964,11 @@ class WebSocketStrategy {
       reason,
       details,
     };
+    this.publishedRevisionIds.add(revision.id);
+    if (this.publishedRevisionIds.size > 100) {
+      const oldest = this.publishedRevisionIds.values().next().value;
+      this.publishedRevisionIds.delete(oldest);
+    }
 
     await new Promise((resolve) => {
       chrome.storage.local.set({ [ICIPO_DATA_REVISION_KEY]: revision }, () => {
@@ -1965,7 +2055,7 @@ class WebSocketStrategy {
   }
 
   // Accepts a `Paper` instance or a plain paper object and returns the server response
-  async savePaper(paper) {
+  async savePaper(paper, { notify = true } = {}) {
     if (!paper) {
       return Promise.reject(new Error("O artigo a salvar não pode ser vazio."));
     }
@@ -1977,10 +2067,40 @@ class WebSocketStrategy {
     }
 
     const result = await this.send('save_paper', { paperId: data.id, data });
-    await this.notifyDataRefresh('paper_saved', {
-      paperId: data.id,
-      phaseLabel: data.phaseLabel || data.iterationId || null,
-    });
+    if (notify) {
+      await this.notifyDataRefresh('paper_saved', {
+        paperId: data.id,
+        phaseLabel: data.phaseLabel || data.iterationId || null,
+      });
+    }
+    return result;
+  }
+
+  async savePapers(papers = [], { notify = true } = {}) {
+    const list = (Array.isArray(papers) ? papers : [])
+      .filter(Boolean)
+      .map(p => (p instanceof Paper ? p.toJSON() : p))
+      .filter(p => p.id || p.id === 0);
+    if (!list.length) return { count: 0 };
+
+    let result;
+    try {
+      result = await this.send('save_papers', { papers: list });
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (msg.includes('Unknown act')) {
+        for (const paper of list) {
+          await this.savePaper(paper, { notify: false });
+        }
+        result = { count: list.length };
+      } else {
+        throw err;
+      }
+    }
+
+    if (notify) {
+      await this.notifyDataRefresh('papers_batch_saved', { count: list.length });
+    }
     return result;
   }
 
@@ -2085,8 +2205,8 @@ class WebSocketStrategy {
     });
   }
 
-  async getAllHighlightedLinksForActiveProject() {
-    return this.send('get_all_highlights', {});
+  async getAllHighlightedLinksForActiveProject(options = {}) {
+    return this.send('get_all_highlights', options || {});
   }
 
   async set(items) {
@@ -2352,18 +2472,28 @@ class StorageService {
     return Promise.resolve();
   }
 
-  async getAllHighlightedLinksForActiveProject() {
+  async getAllHighlightedLinksForActiveProject(options = {}) {
     if (!this.initialized) await this.init();
-    return this.strategy.getAllHighlightedLinksForActiveProject();
+    return this.strategy.getAllHighlightedLinksForActiveProject(options);
+  }
+
+  wasRevisionPublishedHere(revisionId) {
+    return Boolean(this.strategy?.wasRevisionPublishedHere?.(revisionId));
   }
 
   // ========== Paper CRUD ==========
 
   // savePaper accepts a single `paper` object (must include `id`)
-  async savePaper(paper) {
+  async savePaper(paper, options) {
     if (!this.initialized) await this.init();
     if (!paper || (!paper.id && !(paper.id === 0))) return { status: 'error', message: 'Paper JSON must include an id.' };
-    return this.strategy.savePaper(paper);
+    return this.strategy.savePaper(paper, options);
+  }
+
+  async savePapers(papers = [], options) {
+    if (!this.initialized) await this.init();
+    if (!Array.isArray(papers) || !papers.length) return { status: 'ok', data: { count: 0 } };
+    return this.strategy.savePapers(papers, options);
   }
 
   async loadPaper(paperId) {

@@ -102,21 +102,23 @@
 
       <TutorialDropdownCard />
 
-      <div class="viewContainer" class:hidden={$activeViewStore !== 'overview'}>
-        <OverviewView />
-      </div>
-
-      <div class="viewContainer" class:hidden={$activeViewStore !== 'categories'}>
-        <CategoriesView />
-      </div>
-
-      <div class="viewContainer" class:hidden={$activeViewStore !== 'phases'}>
-        <PhasesView />
-      </div>
-
-      <div class="viewContainer" class:hidden={$activeViewStore !== 'papers'}>
-        <PapersView />
-      </div>
+      {#if $activeViewStore === 'overview'}
+        <div class="viewContainer">
+          <OverviewView />
+        </div>
+      {:else if $activeViewStore === 'categories'}
+        <div class="viewContainer">
+          <CategoriesView />
+        </div>
+      {:else if $activeViewStore === 'phases'}
+        <div class="viewContainer">
+          <PhasesView />
+        </div>
+      {:else if $activeViewStore === 'papers'}
+        <div class="viewContainer">
+          <PapersView />
+        </div>
+      {/if}
     </main>
   </div>
 
@@ -186,14 +188,7 @@
     flex-direction: column;
     overflow: hidden;
     height: 100%;
-  }
-
-  .viewContainer.hidden {
-    display: none !important;
-  }
-
-  .viewContainer:not(.hidden) {
-    animation: viewContainerSlideIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation: viewContainerSlideIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 
   @keyframes viewContainerSlideIn {

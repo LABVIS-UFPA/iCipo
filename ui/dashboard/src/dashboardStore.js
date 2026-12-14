@@ -331,6 +331,11 @@ let liveSyncBound = false;
 let lastDataRevisionId = '';
 let refreshDebounceTimer = null;
 let storageChangeListener = null;
+let focusRefreshListener = null;
+let pageShowRefreshListener = null;
+let loadInFlight = null;
+let pendingLoadRequest = null;
+let lastLoadCompletedAt = 0;
 
 function unwrapStoragePayload(response) {
   if (!response) return {};
@@ -338,31 +343,47 @@ function unwrapStoragePayload(response) {
   return typeof response === "object" ? response : {};
 }
 
-async function fetchOverviewContext(project, consolidatedPapers) {
-  let activeScope = {};
-  let projectScope = {};
+async function fetchDashboardDataParallel(project) {
+  const [papersResult, activeScopeResult, projectScopeResult] = await Promise.all([
+    storage.listPapers(project.id).catch((e) => {
+      console.warn('Erro ao carregar lista de artigos:', e);
+      return [];
+    }),
+    storage.get([
+      "highlightedLinks",
+      "svat_papers",
+      "svat_project",
+      "svat_current_snowball_parent",
+      "svat_current_snowball_title"
+    ]).catch((error) => {
+      console.warn("Não foi possível carregar os artigos da fase ativa para a visão geral.", error);
+      return {};
+    }),
+    typeof storage.getAllHighlightedLinksForActiveProject === "function"
+      ? storage.getAllHighlightedLinksForActiveProject({ includePapers: false }).catch((error) => {
+          console.warn("Não foi possível carregar as marcações da fase ativa.", error);
+          return {};
+        })
+      : Promise.resolve({}),
+  ]);
 
-  try {
-    activeScope = unwrapStoragePayload(await storage.get(["highlightedLinks", "svat_papers", "svat_project"]));
-  } catch (error) {
-    console.warn("Não foi possível carregar os artigos da fase ativa para a visão geral.", error);
-  }
+  let consolidatedPapers = [];
+  if (Array.isArray(papersResult)) consolidatedPapers = papersResult;
+  else if (papersResult?.data && Array.isArray(papersResult.data)) consolidatedPapers = papersResult.data;
 
-  try {
-    if (typeof storage.getAllHighlightedLinksForActiveProject === "function") {
-      projectScope = unwrapStoragePayload(await storage.getAllHighlightedLinksForActiveProject());
-    }
-  } catch (error) {
-    console.warn("Não foi possível carregar as marcações da fase ativa.", error);
-  }
+  const activeScope = unwrapStoragePayload(activeScopeResult);
+  const projectScope = unwrapStoragePayload(projectScopeResult);
 
   const highlightedLinks = projectScope.highlightedLinks
     ? { ...projectScope.highlightedLinks }
     : { ...(activeScope.highlightedLinks || {}) };
 
   return {
+    consolidatedPapers,
     highlightedLinks,
-    scopedPapers: Array.isArray(activeScope.svat_papers) ? activeScope.svat_papers : []
+    scopedPapers: Array.isArray(activeScope.svat_papers) ? activeScope.svat_papers : [],
+    snowballParent: activeScope.svat_current_snowball_parent || null,
+    snowballTitle: activeScope.svat_current_snowball_title || null,
   };
 }
 
@@ -381,6 +402,32 @@ async function loadProjectForDashboard(projectId = null) {
 }
 
 export async function loadDashboardState(silent = false, { projectId = null } = {}) {
+  if (loadInFlight) {
+    pendingLoadRequest = {
+      silent: pendingLoadRequest ? (pendingLoadRequest.silent && silent) : silent,
+      projectId: projectId || pendingLoadRequest?.projectId || null,
+    };
+    return loadInFlight;
+  }
+
+  loadInFlight = (async () => {
+    try {
+      await runLoadDashboardState(silent, { projectId });
+    } finally {
+      lastLoadCompletedAt = Date.now();
+      loadInFlight = null;
+      if (pendingLoadRequest) {
+        const nextReq = pendingLoadRequest;
+        pendingLoadRequest = null;
+        return loadDashboardState(nextReq.silent, { projectId: nextReq.projectId });
+      }
+    }
+  })();
+
+  return loadInFlight;
+}
+
+async function runLoadDashboardState(silent = false, { projectId = null } = {}) {
   if (!silent) accessStateStore.set('loading');
   try {
     const res = await loadProjectForDashboard(projectId);
@@ -397,17 +444,17 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
     let project = res;
     projectStore.set(project);
 
-    let consolidatedPapers = [];
-    try {
-      const papersRes = await storage.listPapers(project.id);
-      if (Array.isArray(papersRes)) consolidatedPapers = papersRes;
-      else if (papersRes?.data && Array.isArray(papersRes.data)) consolidatedPapers = papersRes.data;
-    } catch (e) {
-      console.warn('Erro ao carregar lista de artigos:', e);
-    }
+    const {
+      consolidatedPapers,
+      highlightedLinks,
+      scopedPapers,
+      snowballParent,
+      snowballTitle,
+    } = await fetchDashboardDataParallel(project);
 
-    const { highlightedLinks, scopedPapers } = await fetchOverviewContext(project, consolidatedPapers);
     highlightedLinksStore.set(highlightedLinks);
+    currentSnowballParentIdStore.set(snowballParent);
+    currentSnowballTitleStore.set(snowballTitle);
 
     const mergedPapers = getMergedPapers(consolidatedPapers, scopedPapers, highlightedLinks);
     const activePhaseObj = (project.phases || []).find(p => p.label === project.activePhaseLabel && !p.completed)
@@ -428,12 +475,6 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
       return { ...paper, tags: nextTags };
     });
     papersStore.set(cleanedPapers);
-
-    try {
-      const snowballData = await storage.get(["svat_current_snowball_parent", "svat_current_snowball_title"]);
-      currentSnowballParentIdStore.set(snowballData.svat_current_snowball_parent || null);
-      currentSnowballTitleStore.set(snowballData.svat_current_snowball_title || null);
-    } catch {}
 
     const hasPhases = Array.isArray(project.phases) && project.phases.length > 0;
     let hasCategories = Array.isArray(project.categories) && project.categories.length > 0;
@@ -550,7 +591,8 @@ export async function loadDashboardState(silent = false, { projectId = null } = 
 export function scheduleDashboardRefresh(reason = "storage_change", delayMs = 220) {
   if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
   refreshDebounceTimer = setTimeout(() => {
-    loadDashboardState();
+    refreshDebounceTimer = null;
+    loadDashboardState(true);
   }, delayMs);
 }
 
@@ -564,30 +606,28 @@ export function bindStorageSync() {
     storageChangeListener = (changes, areaName) => {
       if (areaName !== "local") return;
 
-      // Atualização automática imediata ao marcar link ou alterar dados no storage
-      if (
+      const revision = changes[ICIPO_DATA_REVISION_KEY]?.newValue;
+      if (revision) {
+        const revisionId = String(revision.id || revision.at || "");
+        if (revisionId && storage.wasRevisionPublishedHere?.(revisionId)) {
+          lastDataRevisionId = revisionId;
+        } else if (!revisionId || revisionId !== lastDataRevisionId) {
+          lastDataRevisionId = revisionId;
+          scheduleDashboardRefresh(revision.reason || "data_revision", 80);
+        }
+      } else if (
         changes.highlightedLinks ||
         changes.svat_papers ||
         changes.svat_project ||
         changes.papers ||
-        changes.projects ||
-        changes[ICIPO_DATA_REVISION_KEY]
+        changes.projects
       ) {
-        scheduleDashboardRefresh("storage_data_change", 40);
-      }
-
-      const revision = changes[ICIPO_DATA_REVISION_KEY]?.newValue;
-      if (revision) {
-        const revisionId = String(revision.id || revision.at || "");
-        if (!revisionId || revisionId !== lastDataRevisionId) {
-          lastDataRevisionId = revisionId;
-          scheduleDashboardRefresh(revision.reason || "data_revision", 40);
-        }
+        scheduleDashboardRefresh("storage_data_change", 80);
       }
 
       if (changes.server_status?.newValue === "Conectado") {
         serverStatusStore.set('Conectado');
-        scheduleDashboardRefresh("server_reconnected", 60);
+        scheduleDashboardRefresh("server_reconnected", 100);
       } else if (changes.server_status?.newValue) {
         serverStatusStore.set(changes.server_status.newValue);
       }
@@ -611,14 +651,24 @@ export function bindStorageSync() {
         message?.type === 'DATA_UPDATED' ||
         message?.action === 'paper_marked'
       ) {
-        scheduleDashboardRefresh("runtime_broadcast", 40);
+        scheduleDashboardRefresh("runtime_broadcast", 80);
       }
     };
     chrome.runtime.onMessage.addListener(runtimeMessageListener);
   }
 
-  window.addEventListener("focus", () => scheduleDashboardRefresh("window_focus", 40));
-  window.addEventListener("pageshow", () => scheduleDashboardRefresh("page_show", 40));
+  focusRefreshListener = () => {
+    if (Date.now() - lastLoadCompletedAt > 1500) {
+      scheduleDashboardRefresh("window_focus", 120);
+    }
+  };
+  pageShowRefreshListener = () => {
+    if (Date.now() - lastLoadCompletedAt > 1500) {
+      scheduleDashboardRefresh("page_show", 120);
+    }
+  };
+  window.addEventListener("focus", focusRefreshListener);
+  window.addEventListener("pageshow", pageShowRefreshListener);
 }
 
 export function unbindStorageSync() {
@@ -629,6 +679,14 @@ export function unbindStorageSync() {
   if (runtimeMessageListener && typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     chrome.runtime.onMessage.removeListener(runtimeMessageListener);
     runtimeMessageListener = null;
+  }
+  if (focusRefreshListener) {
+    window.removeEventListener("focus", focusRefreshListener);
+    focusRefreshListener = null;
+  }
+  if (pageShowRefreshListener) {
+    window.removeEventListener("pageshow", pageShowRefreshListener);
+    pageShowRefreshListener = null;
   }
   if (refreshDebounceTimer) {
     clearTimeout(refreshDebounceTimer);
@@ -778,7 +836,7 @@ export async function updatePaperFieldAction(paperId, field, val) {
     console.warn("Não foi possível sincronizar svat_papers:", e);
   }
 
-  await loadDashboardState();
+  await loadDashboardState(true);
 }
 
 // Modal "Editar artigo" (metadados e DOI), portado do dashboard da main.
@@ -1291,6 +1349,14 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
     const changedPapers = [];
     const processedIds = new Set();
 
+    const highlightedByCanonical = new Map();
+    for (const storedUrl of Object.keys(highlightedLinks)) {
+      const canonical = normalizeUrl(storedUrl);
+      if (!canonical) continue;
+      if (!highlightedByCanonical.has(canonical)) highlightedByCanonical.set(canonical, []);
+      highlightedByCanonical.get(canonical).push(storedUrl);
+    }
+
     for (const renderedPaper of selectedPapers) {
       const scopedIndex = findPaperIndexForBulk(scopedPapers, renderedPaper);
       const scopedPaper = scopedIndex >= 0 ? scopedPapers[scopedIndex] : null;
@@ -1317,13 +1383,15 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
 
       const canonicalUrl = normalizeUrl(nextPaper.url || "");
       if (canonicalUrl && targetPhase.label === project.activePhaseLabel) {
-        for (const storedUrl of Object.keys(highlightedLinks)) {
-          if (normalizeUrl(storedUrl) === canonicalUrl) delete highlightedLinks[storedUrl];
+        const existingKeys = highlightedByCanonical.get(canonicalUrl);
+        if (existingKeys) {
+          for (const storedUrl of existingKeys) delete highlightedLinks[storedUrl];
         }
         highlightedLinks[nextPaper.url] = {
           color: normalizeHexColor(category.color, category.color || ""),
           categoryName: category.title || category.name || category.label || ""
         };
+        highlightedByCanonical.set(canonicalUrl, [nextPaper.url]);
       }
     }
 
@@ -1331,12 +1399,9 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
       throw new Error("Nenhum dos artigos selecionados pôde ser reclassificado.");
     }
 
-    const saveResults = await Promise.all(
-      changedPapers.map(paper => storage.savePaper(paper))
-    );
-    const failedSave = saveResults.find(result => result?.status === "error");
-    if (failedSave) {
-      throw new Error(failedSave.message || "Não foi possível salvar um dos artigos.");
+    const saveResult = await storage.savePapers(changedPapers);
+    if (saveResult?.status === "error") {
+      throw new Error(saveResult.message || "Não foi possível salvar os artigos selecionados.");
     }
 
     if (targetPhase.label === project.activePhaseLabel) {
@@ -1359,7 +1424,7 @@ export async function applyPaperBulkCategoryAction(category, requestedOutcome, t
       await updateScholarContextMenu();
     }
 
-    await loadDashboardState();
+    await loadDashboardState(true);
 
     selectedPaperIdsStore.set(new Set());
     const normalizedOutcome = normalizeCategoryMetricType(requestedOutcome, "pending");
@@ -1451,6 +1516,7 @@ export async function bulkDeleteMarkedSelectedAction(targetPhaseLabel = null) {
       await storage.set({ highlightedLinks, svat_papers: remainingScopedPapers });
     }
 
+    const updatedPapers = [];
     for (const paper of selectedPapers) {
       const nextPaper = removePaperClassificationFromActivePhase(
         paper,
@@ -1459,11 +1525,14 @@ export async function bulkDeleteMarkedSelectedAction(targetPhaseLabel = null) {
         project.phases
       );
       if (nextPaper) {
-        await storage.savePaper(nextPaper);
+        updatedPapers.push(nextPaper);
       }
     }
+    if (updatedPapers.length) {
+      await storage.savePapers(updatedPapers);
+    }
 
-    await loadDashboardState();
+    await loadDashboardState(true);
     selectedPaperIdsStore.set(new Set());
     setBulkStatus(
       `${selectedPapers.length} artigo${selectedPapers.length === 1 ? " foi retirado" : "s foram retirados"} da fase “${targetPhase.title || targetPhase.label}”.`,
@@ -1751,6 +1820,7 @@ export async function savePhaseAction(phasePayload, phaseEditingLabel = null) {
     ...(Array.isArray(targetPhase?.papers?.inheritedAccumulated) ? targetPhase.papers.inheritedAccumulated : []),
   ].map(String));
 
+  const papersToSyncTags = [];
   for (const paper of freshPapers) {
     const paperId = String(paper?.id ?? '');
     if (!paperId) continue;
@@ -1767,16 +1837,18 @@ export async function savePhaseAction(phasePayload, phaseEditingLabel = null) {
     const tagsChanged = merged.length !== currentTags.length || merged.some((tag, i) => tag !== currentTags[i]);
     if (!tagsChanged && !needsPhaseLabel) continue;
 
-    const nextPaper = {
+    papersToSyncTags.push({
       ...paper,
       tags: merged,
       ...(needsPhaseLabel ? { phaseLabel: targetLabel } : {}),
       updatedAt: new Date().toISOString(),
-    };
+    });
+  }
+  if (papersToSyncTags.length > 0) {
     try {
-      await storage.savePaper(nextPaper);
+      await storage.savePapers(papersToSyncTags);
     } catch (e) {
-      console.warn('Erro ao sincronizar tags da fase no artigo:', e);
+      console.warn('Erro ao sincronizar tags da fase nos artigos:', e);
     }
   }
 
@@ -1986,6 +2058,7 @@ export async function migrateAndFinalizeCategoryDeletionAction(sourceLabel, targ
     : {};
   let scopedPapers = Array.isArray(rawContext?.svat_papers) ? [...rawContext.svat_papers] : [];
 
+  const migratedPapers = [];
   for (const paper of affectedPapers) {
     const nextPaper = { ...paper };
     const prevClassifications = nextPaper.classifications && typeof nextPaper.classifications === "object" && !Array.isArray(nextPaper.classifications)
@@ -2035,7 +2108,7 @@ export async function migrateAndFinalizeCategoryDeletionAction(sourceLabel, targ
     nextPaper.history = history;
     nextPaper.updatedAt = new Date().toISOString();
 
-    await storage.savePaper(nextPaper);
+    migratedPapers.push(nextPaper);
 
     const scopedIdx = scopedPapers.findIndex(p => p.id === nextPaper.id || p.url === nextPaper.url);
     if (scopedIdx >= 0) scopedPapers[scopedIdx] = nextPaper;
@@ -2046,6 +2119,9 @@ export async function migrateAndFinalizeCategoryDeletionAction(sourceLabel, targ
         categoryName: targetCategory.title || targetCategory.name || targetCategory.label || ""
       };
     }
+  }
+  if (migratedPapers.length) {
+    await storage.savePapers(migratedPapers);
   }
 
   try {
@@ -2060,7 +2136,7 @@ export async function migrateAndFinalizeCategoryDeletionAction(sourceLabel, targ
   await storage.saveProject(projectInstance);
   await updateScholarContextMenu();
   closeCategoryMigrationModal();
-  await loadDashboardState();
+  await loadDashboardState(true);
 }
 
 export const isCategoryTransferModalOpenStore = writable(false);
@@ -2184,6 +2260,15 @@ export async function transferPapersBetweenCategoriesAction(
     : {};
   let scopedPapers = Array.isArray(rawContext?.svat_papers) ? [...rawContext.svat_papers] : [];
 
+  const highlightedByCanonical = new Map();
+  for (const storedUrl of Object.keys(highlightedLinks)) {
+    const canonical = normalizeUrl(storedUrl);
+    if (!canonical) continue;
+    if (!highlightedByCanonical.has(canonical)) highlightedByCanonical.set(canonical, []);
+    highlightedByCanonical.get(canonical).push(storedUrl);
+  }
+
+  const transferredPapers = [];
   for (const paper of affectedPapers) {
     const nextPaper = { ...paper };
     const prevClassifications = nextPaper.classifications && typeof nextPaper.classifications === "object" && !Array.isArray(nextPaper.classifications)
@@ -2258,7 +2343,7 @@ export async function transferPapersBetweenCategoriesAction(
     nextPaper.history = history;
     nextPaper.updatedAt = classifiedAt;
 
-    await storage.savePaper(nextPaper);
+    transferredPapers.push(nextPaper);
 
     const scopedIdx = scopedPapers.findIndex(p => p.id === nextPaper.id || p.url === nextPaper.url);
     if (scopedIdx >= 0) scopedPapers[scopedIdx] = nextPaper;
@@ -2266,14 +2351,19 @@ export async function transferPapersBetweenCategoriesAction(
 
     const canonicalUrl = normalizeUrl(nextPaper.url || "");
     if (canonicalUrl) {
-      for (const storedUrl of Object.keys(highlightedLinks)) {
-        if (normalizeUrl(storedUrl) === canonicalUrl) delete highlightedLinks[storedUrl];
+      const existingKeys = highlightedByCanonical.get(canonicalUrl);
+      if (existingKeys) {
+        for (const storedUrl of existingKeys) delete highlightedLinks[storedUrl];
       }
       highlightedLinks[nextPaper.url] = {
         color: targetColor,
         categoryName: targetCategory.title || targetCategory.name || targetCategory.label || ""
       };
+      highlightedByCanonical.set(canonicalUrl, [nextPaper.url]);
     }
+  }
+  if (transferredPapers.length) {
+    await storage.savePapers(transferredPapers);
   }
 
   try {
@@ -2284,7 +2374,7 @@ export async function transferPapersBetweenCategoriesAction(
 
   await updateScholarContextMenu();
   closeCategoryTransferModal();
-  await loadDashboardState();
+  await loadDashboardState(true);
   return affectedPapers.length;
 }
 

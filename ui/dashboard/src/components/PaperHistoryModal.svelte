@@ -17,24 +17,24 @@
   $: isOpen = $isHistoryModalOpenStore;
   $: rawPaper = $historyModalPaperStore;
 
-  // Garante reatividade com o store principal para refletir alterações recentes
-  $: activePaper = ($papersStore || []).find((p) => p.id === rawPaper?.id) || rawPaper || {};
+  // Garante reatividade com o store principal apenas enquanto o modal está aberto
+  $: activePaper = isOpen ? (($papersStore || []).find((p) => p.id === rawPaper?.id) || rawPaper || {}) : {};
 
   $: historyList = (() => {
-    if (!activePaper || !Array.isArray(activePaper.history)) return [];
+    if (!isOpen || !activePaper || !Array.isArray(activePaper.history)) return [];
     return [...activePaper.history].sort((a, b) => (b.ts || "").localeCompare(a.ts || ""));
   })();
 
-  $: categories = Array.isArray($projectStore?.categories) ? $projectStore.categories : [];
-  $: phases = Array.isArray($projectStore?.phases) ? $projectStore.phases : [];
+  $: categories = isOpen && Array.isArray($projectStore?.categories) ? $projectStore.categories : [];
+  $: phases = isOpen && Array.isArray($projectStore?.phases) ? $projectStore.phases : [];
 
-  $: parentPaperId = activePaper?.parentPaperId || null;
-  $: parentPaper = parentPaperId
+  $: parentPaperId = isOpen ? (activePaper?.parentPaperId || null) : null;
+  $: parentPaper = isOpen && parentPaperId
     ? ($papersStore || []).find((p) => String(p.id) === String(parentPaperId))
     : null;
 
   $: childPapers = (() => {
-    if (!activePaper?.id && activePaper?.id !== 0) return [];
+    if (!isOpen || (!activePaper?.id && activePaper?.id !== 0)) return [];
     const activePhase = $activePhaseLabelStore || "";
     return ($papersStore || []).filter((p) => {
       if (String(p.parentPaperId) !== String(activePaper.id)) return false;

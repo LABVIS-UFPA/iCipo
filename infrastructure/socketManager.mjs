@@ -33,6 +33,8 @@ class WebsocketManager {
     this.legacyResponseQueues = {};
     // Variável global para o supressor saber qual URL ignorar
     this.currentConnectingUrl = "";
+    this._pendingLogs = [];
+    this._logFlushTimer = null;
     this.tryAutoConnect();
   }
 
@@ -54,15 +56,36 @@ class WebsocketManager {
   }
 
   appendLog(msg) {
+    const rawText = typeof msg === 'string' ? msg : String(msg ?? '');
+    const compact = rawText.length > 260 ? `${rawText.slice(0, 260)}… (${rawText.length} chars)` : rawText;
+
     if (typeof chrome !== 'undefined' && chrome.storage) {
-      chrome.storage.local.get({ server_messages: [] }, (res) => {
-        const msgs = Array.isArray(res.server_messages) ? res.server_messages : [];
-        msgs.push({ time: Date.now(), data: msg });
-        chrome.storage.local.set({ server_messages: msgs.slice(-500) });
-      });
+      this._pendingLogs.push({ time: Date.now(), data: compact });
+      if (this._pendingLogs.length > 200) {
+        this._pendingLogs = this._pendingLogs.slice(-200);
+      }
+      if (!this._logFlushTimer) {
+        this._logFlushTimer = setTimeout(() => {
+          this._logFlushTimer = null;
+          const batch = this._pendingLogs.splice(0, this._pendingLogs.length);
+          if (!batch.length) return;
+          chrome.storage.local.get({ server_messages: [] }, (res) => {
+            const existing = Array.isArray(res.server_messages) ? res.server_messages : [];
+            // Compacta entradas legadas gigantes que possam ter ficado salvas antes da otimização
+            const trimmedExisting = existing.slice(-200).map((entry) => {
+              if (entry && typeof entry.data === 'string' && entry.data.length > 300) {
+                return { ...entry, data: `${entry.data.slice(0, 260)}…` };
+              }
+              return entry;
+            });
+            const merged = trimmedExisting.concat(batch).slice(-200);
+            chrome.storage.local.set({ server_messages: merged });
+          });
+        }, 250);
+      }
     } else {
       // Fallback amigável para quando rodar no Node.js ou testes
-      console.log(`[WS Log]: ${msg}`); 
+      console.log(`[WS Log]: ${compact}`);
     }
   }
 
@@ -172,7 +195,6 @@ class WebsocketManager {
   }
 
   send(data, responseHandler) {
-    console.log("WebsocketManager.send", data);
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
       const responseKey = data && typeof data === 'object'
         ? (data.requestId || data.act)
@@ -185,8 +207,12 @@ class WebsocketManager {
           this.legacyResponseQueues[data.act] = queue;
         }
       }
-      this.socket.send(JSON.stringify(data));
-      this.appendLog("➡️ " + (typeof data === 'string' ? data : JSON.stringify(data)));
+      const serialized = typeof data === 'string' ? data : JSON.stringify(data);
+      this.socket.send(serialized);
+      const summary = (data && typeof data === 'object' && data.act)
+        ? `➡️ ${data.act} (${serialized.length} B)`
+        : `➡️ ${serialized}`;
+      this.appendLog(summary);
       return true;
     }
     console.warn("WebSocket não está conectado. Não foi possível enviar a mensagem.");

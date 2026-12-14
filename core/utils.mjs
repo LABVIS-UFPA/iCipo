@@ -1,10 +1,13 @@
 // Shared utility functions for Marcalink Snowballing
 
+const ptBrDateFormatter = new Intl.DateTimeFormat("pt-BR");
+
 export function fmtDate(iso) {
     if (!iso) return "";
     try {
         const d = new Date(iso);
-        return d.toLocaleDateString("pt-BR");
+        if (Number.isNaN(d.getTime())) return iso;
+        return ptBrDateFormatter.format(d);
     } catch {
         return iso;
     }
@@ -183,54 +186,69 @@ export function normalizeCategoryMetricType(value, fallback = "pending") {
  * rastreamento conhecidos, evitando duplicatas causadas por pequenas
  * variações do mesmo endereço.
  */
+const REMOVABLE_URL_PARAMS = new Set([
+    "casa_token",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "gclid",
+    "fbclid",
+]);
+
+const normalizedUrlCache = new Map();
+const MAX_NORMALIZED_URL_CACHE = 4000;
+
 export function normalizeArticleUrl(value) {
     const raw = String(value || "").trim();
     if (!raw) return "";
 
+    const cached = normalizedUrlCache.get(raw);
+    if (cached !== undefined) return cached;
+
+    let result;
     try {
         const url = new URL(raw);
         url.hash = "";
         url.hostname = url.hostname.toLowerCase();
 
-        const removableParams = new Set([
-            "casa_token",
-            "utm_source",
-            "utm_medium",
-            "utm_campaign",
-            "utm_term",
-            "utm_content",
-            "gclid",
-            "fbclid",
-        ]);
-
-        for (const key of [...url.searchParams.keys()]) {
-            if (removableParams.has(key.toLowerCase())) {
-                url.searchParams.delete(key);
+        if (url.search) {
+            for (const key of [...url.searchParams.keys()]) {
+                if (REMOVABLE_URL_PARAMS.has(key.toLowerCase())) {
+                    url.searchParams.delete(key);
+                }
             }
-        }
 
-        const sortedParams = [...url.searchParams.entries()]
-            .sort(([keyA, valueA], [keyB, valueB]) => {
-                const keyComparison = keyA.localeCompare(keyB);
-                return keyComparison || valueA.localeCompare(valueB);
-            });
-        url.search = "";
-        for (const [key, itemValue] of sortedParams) {
-            url.searchParams.append(key, itemValue);
+            const sortedParams = [...url.searchParams.entries()]
+                .sort(([keyA, valueA], [keyB, valueB]) => {
+                    const keyComparison = keyA.localeCompare(keyB);
+                    return keyComparison || valueA.localeCompare(valueB);
+                });
+            url.search = "";
+            for (const [key, itemValue] of sortedParams) {
+                url.searchParams.append(key, itemValue);
+            }
         }
 
         if (url.pathname.length > 1) {
             url.pathname = url.pathname.replace(/\/+$/g, "");
         }
 
-        return url.toString();
+        result = url.toString();
     } catch {
-        return raw
+        result = raw
             .replace(/([?&])casa_token=[^&#]*/gi, "$1")
             .replace(/[?&]+$/g, "")
             .replace(/#.*$/g, "")
             .replace(/\/+$/g, "");
     }
+
+    if (normalizedUrlCache.size >= MAX_NORMALIZED_URL_CACHE) {
+        normalizedUrlCache.clear();
+    }
+    normalizedUrlCache.set(raw, result);
+    return result;
 }
 
 /**

@@ -51,10 +51,8 @@ body{
   overflow:hidden;
   background:var(--workspace);
   transform-origin:right center;
-  transition:transform 0.4s cubic-bezier(0.16, 1, 0.3, 1),
-             filter 0.4s cubic-bezier(0.16, 1, 0.3, 1),
-             border-radius 0.4s cubic-bezier(0.16, 1, 0.3, 1),
-             box-shadow 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+  transition:transform 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+             border-radius 0.24s cubic-bezier(0.16, 1, 0.3, 1);
   will-change:transform;
 }
 
@@ -63,8 +61,6 @@ body.hasSidePanelOpen .appContentShiftWrapper{
   transform:translateX(-180px) scale(0.985);
   border-radius:18px;
   overflow:hidden;
-  filter:brightness(0.91) contrast(1.02);
-  box-shadow:-20px 0 60px rgba(0,0,0,0.52);
   pointer-events:none;
   user-select:none;
 }
@@ -409,8 +405,7 @@ input::placeholder {
   top:0;
   z-index:10;
 
-  background: rgba(11,15,23,0.6);
-  backdrop-filter: blur(8px);
+  background: rgba(11,15,23,0.92);
   text-align:left;
   font-size:12px;
   color: rgba(234,240,255,0.85);
@@ -495,6 +490,10 @@ input::placeholder {
 .linkBtn:hover{color: rgba(234,240,255,0.92)}
 
 /* Artigos: identificação suave pela cor da categoria */
+#papersTable tbody tr{
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
 #papersTable tbody tr.paperCategoryRow td{
   background: var(--paper-category-tint, transparent);
 }
@@ -1015,8 +1014,6 @@ button:disabled{
   position:fixed;
   inset:0;
   background:rgba(3, 10, 18, 0.48);
-  backdrop-filter:blur(3px);
-  -webkit-backdrop-filter:blur(3px);
   z-index:190; /* below panel (200) */
   pointer-events:auto;
 }
@@ -3475,7 +3472,6 @@ button.phaseCategoryBadgeItem:disabled{
   inset:0;
   z-index:1190!important;
   background:rgba(15,23,42,.45);
-  backdrop-filter:blur(2px);
   transition:opacity .18s ease;
 }
 .phaseArchivePanel{

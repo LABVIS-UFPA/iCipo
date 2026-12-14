@@ -73,9 +73,9 @@
 
   $: isEditing = Boolean(editingCategory && editingCategory.label);
   $: isDefault = isEditing && isDefaultCategory(editingCategory?.label);
-  $: allPapers = $papersStore || [];
-  $: linkedPaperCount = (isEditing && editingCategory?.label) ? getPapersForCategory(allPapers, editingCategory.label).length : 0;
-  $: deletionBlockReason = isEditing
+  $: allPapers = isOpen ? ($papersStore || []) : [];
+  $: linkedPaperCount = (isOpen && isEditing && editingCategory?.label) ? getPapersForCategory(allPapers, editingCategory.label).length : 0;
+  $: deletionBlockReason = (isOpen && isEditing)
     ? getCategoryDeletionBlockReason(project, editingCategory.label, allPapers)
     : '';
   $: cannotDelete = isEditing && (Boolean(deletionBlockReason) || isDeleting || isDefault);

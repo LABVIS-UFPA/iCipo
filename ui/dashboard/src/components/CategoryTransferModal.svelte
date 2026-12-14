@@ -32,21 +32,23 @@
   let errorField = "";
   let lastTargetLabel = "";
 
+  let visibleLimit = 50;
+
   $: isOpen = $isCategoryTransferModalOpenStore;
   $: initialSource = $categoryTransferInitialSourceStore;
   $: project = $projectStore || {};
-  $: categories = Array.isArray(project.categories) ? project.categories : [];
-  $: phases = Array.isArray(project.phases) ? project.phases : [];
-  $: allPapers = $papersStore || [];
+  $: categories = isOpen && Array.isArray(project.categories) ? project.categories : [];
+  $: phases = isOpen && Array.isArray(project.phases) ? project.phases : [];
+  $: allPapers = isOpen ? ($papersStore || []) : [];
 
-  // Categorias de origem com a contagem de artigos
-  $: categoriesWithCount = categories.map(cat => {
+  // Categorias de origem com a contagem de artigos (só calcula com o modal aberto)
+  $: categoriesWithCount = isOpen ? categories.map(cat => {
     const papers = getPapersForCategory(allPapers, cat.label);
     return {
       ...cat,
       count: papers.length
     };
-  });
+  }) : [];
 
   // Categorias disponíveis para destino (todas exceto a categoria de origem selecionada)
   $: availableTargets = categories.filter(c => c.label !== sourceCategoryLabel);
@@ -110,7 +112,7 @@
 
   // Artigos correspondentes à categoria de origem e filtro de fase
   $: eligiblePapers = (() => {
-    if (!sourceCategoryLabel) return [];
+    if (!isOpen || !sourceCategoryLabel) return [];
     let papers = getPapersForCategory(allPapers, sourceCategoryLabel);
 
     if (phaseFilter) {
@@ -130,20 +132,23 @@
   // Quando a chave de origem ou fase mudar, seleciona todos os artigos elegíveis por padrão
   $: {
     const currentKey = `${sourceCategoryLabel}::${phaseFilter}`;
-    if (currentKey !== lastSelectionKey) {
+    if (isOpen && currentKey !== lastSelectionKey) {
       lastSelectionKey = currentKey;
+      visibleLimit = 50;
       selectedPaperIds = new Set(eligiblePapers.map(p => String(p.id)));
     }
   }
 
   // Filtragem visual da lista pelo campo de pesquisa
-  $: filteredPapers = eligiblePapers.filter(paper => {
+  $: filteredPapers = isOpen ? eligiblePapers.filter(paper => {
     if (!paperSearchText.trim()) return true;
     const q = paperSearchText.toLowerCase();
     const title = String(paper.title || paper.url || "").toLowerCase();
     const authors = String(paper.author || paper.authorsRaw || (Array.isArray(paper.authors) ? paper.authors.join(" ") : "")).toLowerCase();
     return title.includes(q) || authors.includes(q);
-  });
+  }) : [];
+
+  $: visibleTransferPapers = filteredPapers.slice(0, visibleLimit);
 
   function handleSelectAll() {
     selectedPaperIds = new Set(eligiblePapers.map(p => String(p.id)));
@@ -470,7 +475,7 @@
             </div>
           {:else}
             <div class="transferPapersList u-scroll-y">
-              {#each filteredPapers as paper, idx (paper.id || paper.url || idx)}
+              {#each visibleTransferPapers as paper, idx (paper.id || paper.url || idx)}
                 {@const isChecked = selectedPaperIds.has(String(paper.id))}
                 <label class="transferPaperCard" class:transferPaperCard--selected={isChecked}>
                   <input
@@ -494,6 +499,17 @@
                   </div>
                 </label>
               {/each}
+              {#if filteredPapers.length > visibleLimit}
+                <div style="text-align:center;padding:8px 0;">
+                  <button
+                    type="button"
+                    class="btn small ghost"
+                    on:click={() => { visibleLimit += 50; }}
+                  >
+                    Mostrar mais ({filteredPapers.length - visibleLimit} restantes)
+                  </button>
+                </div>
+              {/if}
             </div>
           {/if}
         </div>

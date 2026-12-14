@@ -207,6 +207,24 @@ export function getDynamicPhaseStats(phaseLabel, papers = []) {
   return stats;
 }
 
+const highlightedLinksIndexCache = new WeakMap();
+
+function getHighlightedLinksColorMap(highlightedLinks) {
+  if (!highlightedLinks || typeof highlightedLinks !== "object") return null;
+  let cached = highlightedLinksIndexCache.get(highlightedLinks);
+  if (cached) return cached;
+
+  cached = new Map();
+  for (const [url, color] of Object.entries(highlightedLinks)) {
+    const normalized = normalizeUrl(url);
+    if (!normalized) continue;
+    const hex = normalizeHexColor(color);
+    if (hex) cached.set(normalized, hex);
+  }
+  highlightedLinksIndexCache.set(highlightedLinks, cached);
+  return cached;
+}
+
 // Com requireClassification, o fallback por status só vale para artigos que têm
 // classificação em alguma fase: sem nenhuma referência de categoria e sem
 // classificação, o artigo fica "Sem categoria" (null). Sem a opção, nunca fica.
@@ -220,33 +238,32 @@ export function getPaperCategory(paper, projectCategories = [], highlightedLinks
     typeof paper?.category === "string" ? paper.category : "",
   ].map(value => String(value || "").trim().toLowerCase()).filter(Boolean);
 
-  const categoryByReference = categories.find(cat => {
-    const label = String(cat?.label || "").trim().toLowerCase();
-    const title = String(cat?.title || "").trim().toLowerCase();
-    return (label && explicitCategoryCandidates.includes(label))
-      || (title && explicitCategoryCandidates.includes(title));
-  });
-  if (categoryByReference) return categoryByReference;
+  if (explicitCategoryCandidates.length) {
+    const categoryByReference = categories.find(cat => {
+      const label = String(cat?.label || "").trim().toLowerCase();
+      const title = String(cat?.title || "").trim().toLowerCase();
+      return (label && explicitCategoryCandidates.includes(label))
+        || (title && explicitCategoryCandidates.includes(title));
+    });
+    if (categoryByReference) return categoryByReference;
+  }
 
-  const tags = Array.isArray(paper?.tags)
+  const tags = Array.isArray(paper?.tags) && paper.tags.length
     ? paper.tags.map(tag => String(tag).trim().toLowerCase()).filter(Boolean)
     : [];
 
-  const categoryByTag = categories.find(cat => {
-    const label = String(cat?.label || "").trim().toLowerCase();
-    const title = String(cat?.title || "").trim().toLowerCase();
-    return (label && tags.includes(label)) || (title && tags.includes(title));
-  });
-  if (categoryByTag) return categoryByTag;
+  if (tags.length) {
+    const categoryByTag = categories.find(cat => {
+      const label = String(cat?.label || "").trim().toLowerCase();
+      const title = String(cat?.title || "").trim().toLowerCase();
+      return (label && tags.includes(label)) || (title && tags.includes(title));
+    });
+    if (categoryByTag) return categoryByTag;
+  }
 
   const normalizedPaperUrl = normalizeUrl(paper?.url || "");
-  let resolvedColor = "";
-  for (const [url, color] of Object.entries(highlightedLinks || {})) {
-    if (normalizeUrl(url) === normalizedPaperUrl) {
-      resolvedColor = normalizeHexColor(color);
-      break;
-    }
-  }
+  const colorMap = normalizedPaperUrl ? getHighlightedLinksColorMap(highlightedLinks) : null;
+  const resolvedColor = colorMap ? (colorMap.get(normalizedPaperUrl) || "") : "";
 
   if (resolvedColor) {
     const matchedByColor = categories.find(cat => normalizeHexColor(cat?.color) === resolvedColor);
@@ -275,12 +292,8 @@ export function getPaperCategoryColor(paper, projectCategories = [], highlighted
   if (category) return normalizeHexColor(category.color);
 
   const normalizedPaperUrl = normalizeUrl(paper?.url || "");
-  for (const [url, color] of Object.entries(highlightedLinks || {})) {
-    if (normalizeUrl(url) === normalizedPaperUrl) {
-      return normalizeHexColor(color);
-    }
-  }
-  return "";
+  const colorMap = normalizedPaperUrl ? getHighlightedLinksColorMap(highlightedLinks) : null;
+  return colorMap ? (colorMap.get(normalizedPaperUrl) || "") : "";
 }
 
 export function getPaperMetricType(paper, projectCategories = [], highlightedLinks = {}, activePhaseLabel = null) {
@@ -559,23 +572,33 @@ export function extractPaperYear(paper) {
   return null;
 }
 
+const overviewTimeFormatter = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" });
+const overviewDatePaddedFormatter = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric" });
+const overviewDateFormatter = new Intl.DateTimeFormat("pt-BR");
+
 export function formatOverviewDate(value, includeTime = false) {
   if (!value) return "—";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
+  const ts = date.getTime();
+  if (Number.isNaN(ts)) return "—";
+
+  if (!includeTime) {
+    return overviewDateFormatter.format(date);
+  }
 
   const now = new Date();
-  const sameDay = date.toDateString() === now.toDateString();
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  const isYesterday = date.toDateString() === yesterday.toDateString();
-  const time = date.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  if (sameDay) return `Hoje, ${overviewTimeFormatter.format(date)}`;
 
-  if (includeTime && sameDay) return `Hoje, ${time}`;
-  if (includeTime && isYesterday) return `Ontem, ${time}`;
-  return includeTime
-    ? date.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric" })
-    : date.toLocaleDateString("pt-BR");
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const isYesterday = date.getFullYear() === yesterday.getFullYear()
+    && date.getMonth() === yesterday.getMonth()
+    && date.getDate() === yesterday.getDate();
+  if (isYesterday) return `Ontem, ${overviewTimeFormatter.format(date)}`;
+
+  return overviewDatePaddedFormatter.format(date);
 }
 
 export function getPaperPhaseTitle(paper, phases = [], activePhaseLabel = "") {

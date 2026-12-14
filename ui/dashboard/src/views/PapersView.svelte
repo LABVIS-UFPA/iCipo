@@ -1,6 +1,7 @@
 <script>
   // Aba Artigos: acervo do projeto inteiro, com a fase atual como filtro inicial.
   // Comportamento segue o dashboard da main (ui/dashboard/dashboard.js, renderPapersTable).
+  import { onMount, onDestroy } from "svelte";
   import {
     projectStore,
     papersStore,
@@ -36,10 +37,10 @@
   import {
     fmtDate,
     hexToRgba,
+    normalizeHexColor,
     getPaperCategoryKey,
     getPaperCategoryForPhase,
     getPaperClassification,
-    getPaperCategoryColor,
     getPaperMetricTypeForPhase,
     getPaperMetricLabel,
     getPaperOriginPhaseTitle,
@@ -55,6 +56,32 @@
   } from "../dashboardHelpers.js";
 
   const BULK_OUTCOMES = ["included", "excluded", "pending"];
+  const PAGE_SIZE_OPTIONS = [25, 50, 100, 250];
+
+  let pageSize = 50;
+  let currentPage = 1;
+  let tableWrapEl = null;
+  let searchInput = $paperSearchQueryStore || "";
+  let searchDebounceTimer = null;
+  let lastFilterSignature = "";
+
+  onMount(() => {
+    selectedPaperIdsStore.set(new Set());
+    if (!["all", "included", "excluded", "pending"].includes($paperMetricFilterStore)) {
+      paperMetricFilterStore.set("all");
+    }
+  });
+
+  onDestroy(() => {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+  });
+
+  $: if ($paperSearchQueryStore !== searchInput && !searchDebounceTimer) {
+    searchInput = $paperSearchQueryStore || "";
+  }
 
   $: project = $projectStore || {};
   $: phases = Array.isArray(project.phases) ? project.phases : [];
@@ -86,6 +113,58 @@
   $: rows = $filteredPapersStore;
   $: totalPapers = $papersStore.length;
 
+  $: {
+    const sig = `${effectivePhase}|${$paperMetricFilterStore}|${$paperCategoryFilterStore}|${$paperSearchQueryStore}|${pageSize}`;
+    if (sig !== lastFilterSignature) {
+      lastFilterSignature = sig;
+      currentPage = 1;
+    }
+  }
+
+  $: totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+  $: if (currentPage > totalPages) currentPage = totalPages;
+  $: pageStart = (currentPage - 1) * pageSize;
+  $: pageEnd = Math.min(rows.length, pageStart + pageSize);
+  $: paginatedRows = rows.slice(pageStart, pageEnd);
+
+  // Pré-calcula metadados apenas da página visível, desacoplado de selectedIds
+  // para que marcar/desmarcar checkboxes não recalcule a tabela inteira.
+  $: visibleRowModels = paginatedRows.map((p, idx) => {
+    const paperId = String(p.id);
+    const category = getPaperCategoryForPhase(p, effectivePhase, categories, $highlightedLinksStore, { strict: true });
+    const metricType = getPaperMetricTypeForPhase(p, effectivePhase, categories, $highlightedLinksStore);
+    const categoryColor = category ? normalizeHexColor(category.color) : "";
+    const criterion = getCriterionForClassification(
+      effectivePhase === "all" ? getPaperClassification(p) : getPaperClassificationForPhase(p, effectivePhase),
+      category
+    );
+    const phaseDisplay = getPaperOriginPhaseTitle(p, phases, activePhaseLabel);
+    const belongsToBulkPhase = !bulkPhaseLabel || paperBelongsToPhase(p, bulkPhaseLabel);
+    const reviewed = getPaperReviewedForPhase(p, activePhaseLabel);
+    const readOnly = isReadOnlyPaper(p);
+    const categoryDisplayLabel = p.autoDuplicate
+      ? "Duplicado automático"
+      : (category?.title || category?.label || "Sem categoria");
+
+    return {
+      key: p.id ?? p.url ?? (pageStart + idx),
+      paper: p,
+      paperId,
+      categoryColor,
+      rowStyle: getRowStyle(categoryColor),
+      metricType,
+      metricLabel: getPaperMetricLabel(metricType),
+      criterion,
+      phaseDisplay,
+      belongsToBulkPhase,
+      reviewed,
+      readOnly,
+      categoryDisplayLabel,
+      createdDateText: fmtDate(p.createdAt),
+      tagsText: Array.isArray(p.tags) ? p.tags.join(";") : "",
+    };
+  });
+
   $: selectedIds = $selectedPaperIdsStore;
   $: selectableIds = rows
     .filter(p => !bulkPhaseLabel || paperBelongsToPhase(p, bulkPhaseLabel))
@@ -93,20 +172,6 @@
   $: selectedVisibleCount = selectableIds.filter(id => selectedIds.has(id)).length;
   $: allChecked = selectableIds.length > 0 && selectedVisibleCount === selectableIds.length;
   $: isIndeterminate = selectedVisibleCount > 0 && !allChecked;
-
-  // Ao entrar na aba, a seleção começa vazia (a main recria a tabela a cada renderização).
-  let previousView = $activeViewStore;
-  $: {
-    if ($activeViewStore === "papers" && previousView !== "papers") {
-      selectedPaperIdsStore.set(new Set());
-      // O painel de fase usa o mesmo store com o valor extra "inherited", que não
-      // existe nesta aba; sem isso a tabela ficaria vazia sem explicação.
-      if (!["all", "included", "excluded", "pending"].includes($paperMetricFilterStore)) {
-        paperMetricFilterStore.set("all");
-      }
-    }
-    previousView = $activeViewStore;
-  }
 
   // Remove da seleção artigos que saíram da tabela (filtro ou recarga). Só roda com a aba
   // visível e sem o painel de fase ou o modal de categoria abertos, porque esses fluxos
@@ -118,6 +183,22 @@
     && selectedIds.size > 0
   ) {
     pruneSelection(selectableIds);
+  }
+
+  function goToPage(nextPage) {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === currentPage) return;
+    currentPage = clamped;
+    if (tableWrapEl) tableWrapEl.scrollTop = 0;
+  }
+
+  function handlePageSizeChange(event) {
+    const nextSize = Number(event.target.value);
+    if (Number.isFinite(nextSize) && nextSize > 0) {
+      pageSize = nextSize;
+      currentPage = 1;
+      if (tableWrapEl) tableWrapEl.scrollTop = 0;
+    }
   }
 
   function pruneSelection(ids) {
@@ -154,11 +235,21 @@
   }
 
   function handleSearchInput(event) {
-    paperSearchQueryStore.set(event.target.value);
-    clearSelection();
+    searchInput = event.target.value;
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
+      paperSearchQueryStore.set(searchInput);
+      clearSelection();
+    }, 150);
   }
 
   function handleResetFilters() {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    searchInput = "";
     resetPaperFilters();
     clearSelection();
   }
@@ -326,7 +417,7 @@
       class="input"
       placeholder="Buscar por título, autor, ano, tag ou fase…"
       aria-label="Buscar artigos"
-      value={$paperSearchQueryStore}
+      value={searchInput}
       on:input={handleSearchInput}
     />
 
@@ -383,7 +474,7 @@
     </div>
   {/if}
 
-  <div class="tableWrap u-flex-fill-col u-scroll-y">
+  <div class="tableWrap u-flex-fill-col u-scroll-y" bind:this={tableWrapEl}>
     <table class="table" id="papersTable">
       <thead>
         <tr>
@@ -407,33 +498,19 @@
         </tr>
       </thead>
       <tbody>
-        {#each rows as p, index (p.id ?? p.url ?? index)}
-          {@const paperId = String(p.id)}
-          {@const category = getPaperCategoryForPhase(p, effectivePhase, categories, $highlightedLinksStore, { strict: true })}
-          {@const metricType = getPaperMetricTypeForPhase(p, effectivePhase, categories, $highlightedLinksStore)}
-          {@const categoryColor = category ? getPaperCategoryColor(p, categories, $highlightedLinksStore) : ""}
-          {@const criterion = getCriterionForClassification(
-            effectivePhase === "all" ? getPaperClassification(p) : getPaperClassificationForPhase(p, effectivePhase),
-            category
-          )}
-          {@const phaseDisplay = getPaperOriginPhaseTitle(p, phases, activePhaseLabel)}
-          {@const belongsToBulkPhase = !bulkPhaseLabel || paperBelongsToPhase(p, bulkPhaseLabel)}
-          {@const reviewed = getPaperReviewedForPhase(p, activePhaseLabel)}
-          {@const isSnowballActive = $currentSnowballParentIdStore === paperId}
-          {@const readOnly = isReadOnlyPaper(p)}
-          {@const categoryDisplayLabel = p.autoDuplicate
-            ? "Duplicado automático"
-            : (category?.title || category?.label || "Sem categoria")}
+        {#each visibleRowModels as row (row.key)}
+          {@const p = row.paper}
+          {@const isSnowballActive = $currentSnowballParentIdStore === row.paperId}
 
-          <tr class:paperCategoryRow={Boolean(categoryColor)} style={getRowStyle(categoryColor)}>
+          <tr class:paperCategoryRow={Boolean(row.categoryColor)} style={row.rowStyle}>
             <td>
               <input
                 type="checkbox"
                 class="rowCheck"
                 aria-label="Selecionar artigo"
-                checked={selectedIds.has(paperId)}
-                disabled={!belongsToBulkPhase}
-                title={belongsToBulkPhase ? "" : "Artigo de outra fase: disponível apenas para consulta"}
+                checked={selectedIds.has(row.paperId)}
+                disabled={!row.belongsToBulkPhase}
+                title={row.belongsToBulkPhase ? "" : "Artigo de outra fase: disponível apenas para consulta"}
                 on:change={(e) => togglePaperSelection(p.id, e.target.checked)}
               />
             </td>
@@ -443,9 +520,9 @@
                 <button
                   type="button"
                   class="btn ghost small papersEditBtn"
-                  title={readOnly ? "Marcação sem registro de artigo: somente consulta" : "Editar metadados e DOI"}
+                  title={row.readOnly ? "Marcação sem registro de artigo: somente consulta" : "Editar metadados e DOI"}
                   aria-label="Editar artigo"
-                  disabled={readOnly}
+                  disabled={row.readOnly}
                   on:click={() => openPaperEditModal(p)}
                 >
                   ✏️
@@ -459,7 +536,7 @@
                   {p.title || "(sem título)"}
                 </button>
               </div>
-              <div class="papersMeta">{p.authorsRaw || ""} • {fmtDate(p.createdAt)}</div>
+              <div class="papersMeta">{p.authorsRaw || ""} • {row.createdDateText}</div>
             </td>
 
             <td>
@@ -469,28 +546,28 @@
                 placeholder="—"
                 style="width:64px"
                 aria-label="Ano"
-                disabled={readOnly}
+                disabled={row.readOnly}
                 on:change={(e) => updatePaperFieldAction(p.id, "year", e.target.value)}
               />
             </td>
 
             <td>
-              <span class="paperPhaseBadge" title={phaseDisplay}>{phaseDisplay}</span>
+              <span class="paperPhaseBadge" title={row.phaseDisplay}>{row.phaseDisplay}</span>
             </td>
 
             <td>
               <span class="paperCategoryCell">
                 <span class="categoryBadge">
-                  {#if categoryColor}
-                    <span class="paperCategoryMarker" style="background:{categoryColor}" aria-hidden="true"></span>
+                  {#if row.categoryColor}
+                    <span class="paperCategoryMarker" style="background:{row.categoryColor}" aria-hidden="true"></span>
                   {/if}
-                  <span>{categoryDisplayLabel}</span>
+                  <span>{row.categoryDisplayLabel}</span>
                 </span>
-                <span class="paperOutcomeBadge paperOutcomeBadge--{metricType}">
-                  {getPaperMetricLabel(metricType)}
+                <span class="paperOutcomeBadge paperOutcomeBadge--{row.metricType}">
+                  {row.metricLabel}
                 </span>
-                {#if criterion?.title}
-                  <small class="paperCriterionCell">{criterion.title}</small>
+                {#if row.criterion?.title}
+                  <small class="paperCriterionCell">{row.criterion.title}</small>
                 {/if}
               </span>
             </td>
@@ -498,10 +575,10 @@
             <td>
               <input
                 class="cellInput"
-                value={Array.isArray(p.tags) ? p.tags.join(";") : ""}
+                value={row.tagsText}
                 placeholder="ex: vis;ml"
                 aria-label="Tags"
-                disabled={readOnly}
+                disabled={row.readOnly}
                 on:change={(e) => updatePaperFieldAction(p.id, "tags", e.target.value)}
               />
             </td>
@@ -521,14 +598,14 @@
                   title={isSnowballActive ? "Snowballing ativo (clique para pausar ou finalizar)" : "Iniciar Snowballing a partir deste artigo"}
                   aria-label="Snowballing"
                   aria-pressed={isSnowballActive}
-                  disabled={readOnly}
+                  disabled={row.readOnly}
                   on:click={() => toggleSnowballParentAction(p.id, p.title || "(sem título)")}
                 >
                   🔗
                 </button>
-                {#if isReviewedComplete(reviewed)}
+                {#if isReviewedComplete(row.reviewed)}
                   <span class="paperPhaseBadge papersReviewBadge papersReviewBadge--done" title="Snowballing / revisão concluída">✔ Revisado</span>
-                {:else if reviewed === "paused"}
+                {:else if row.reviewed === "paused"}
                   <span class="paperPhaseBadge papersReviewBadge papersReviewBadge--paused" title="Snowballing pausado">⏸ Pausado</span>
                 {/if}
               </div>
@@ -548,6 +625,52 @@
       </tbody>
     </table>
   </div>
+
+  {#if rows.length > 25}
+    <div class="papersPaginationBar" aria-label="Paginação da tabela de artigos">
+      <span class="papersPaginationInfo">
+        Exibindo <strong>{pageStart + 1}–{pageEnd}</strong> de <strong>{rows.length}</strong> artigos
+      </span>
+
+      <div class="papersPaginationControls">
+        <label class="papersPageSizeLabel">
+          <span>Por página:</span>
+          <select
+            class="input papersPageSizeSelect"
+            aria-label="Artigos por página"
+            value={pageSize}
+            on:change={handlePageSizeChange}
+          >
+            {#each PAGE_SIZE_OPTIONS as opt (opt)}
+              <option value={opt}>{opt}</option>
+            {/each}
+          </select>
+        </label>
+
+        <button
+          type="button"
+          class="btn small"
+          disabled={currentPage <= 1}
+          on:click={() => goToPage(currentPage - 1)}
+        >
+          ← Anterior
+        </button>
+
+        <span class="papersPageIndicator">
+          Página <strong>{currentPage}</strong> de <strong>{totalPages}</strong>
+        </span>
+
+        <button
+          type="button"
+          class="btn small"
+          disabled={currentPage >= totalPages}
+          on:click={() => goToPage(currentPage + 1)}
+        >
+          Próxima →
+        </button>
+      </div>
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -634,5 +757,47 @@
     padding: 28px;
     text-align: center;
     color: var(--text-muted);
+  }
+
+  .papersPaginationBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    margin-top: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    font-size: 12px;
+    color: var(--text-muted);
+    flex: 0 0 auto;
+  }
+
+  .papersPaginationControls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .papersPageSizeLabel {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-right: 6px;
+  }
+
+  .papersPageSizeSelect {
+    width: auto;
+    min-width: 68px;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .papersPageIndicator {
+    padding: 0 4px;
+    color: var(--text);
   }
 </style>
